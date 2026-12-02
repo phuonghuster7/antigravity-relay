@@ -248,6 +248,10 @@ const en = {
     tokenStatsCollapseSessions: "Show Top 20",
     tokenStatsScopePeriod: "Current",
     tokenStatsScopeAll: "All",
+    importAccountsSuccess: 'Imported {0} account(s) into Antigravity Relay ({1} skipped).',
+    importAccountsNone: 'No new valid accounts found in the selected folder.',
+    importAccountsInvalid: 'Selected folder does not contain valid account JSON files.',
+    autoRotateUiSaved: 'Auto-Rotate settings saved.',
 };
 function getCurrentLanguage() {
     return 'en';

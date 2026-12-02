@@ -2,7 +2,7 @@
 	"name": "antigravity-relay",
 	"displayName": "Antigravity Relay",
 	"description": "%extension.description%",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"publisher": "phuonghuster7",
 	"license": "MIT",
 	"icon": "resources/icon.png",
@@ -84,6 +84,11 @@
 				"command": "antigravityRelay.batchImportTokens",
 				"title": "Antigravity Relay: Batch Import Tokens",
 				"icon": "$(import)"
+			},
+			{
+				"command": "antigravityRelay.importAccountsFromFolder",
+				"title": "%command.importAccountsFromFolder%",
+				"icon": "$(folder-opened)"
 			}
 		],
 		"configuration": {

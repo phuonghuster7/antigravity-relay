@@ -9,6 +9,7 @@
 	"command.openSwitchLogs": "Antigravity Relay: Open Account Switching Logs Directory",
 	"command.diagnoseEnvironment": "Antigravity Relay: Environment Diagnosis",
 	"command.refreshTokenStats": "Antigravity Relay: Refresh Token Usage Stats",
+	"command.importAccountsFromFolder": "Antigravity Relay: Import Accounts from Backup Folder",
 	"config.autoRefreshInterval.description": "Time interval (minutes) for automatic account quota info refresh. Set to 0 to disable automatic refresh.",
 	"config.switchMode.description": "Account switching mode: 'hot' (Default) updates IDE memory via internal IPC + credentials in-place without restarting the IDE; 'safe' updates plugin/DB only and prompts manual IDE restart; 'advanced' closes and restarts the whole IDE.",
 	"config.hotRestartLanguageServer.description": "In 'hot' switch mode, restart only the background language server / agy hub subprocess (rate-limited to avoid crash thresholds) while keeping the IDE window and tabs open.",

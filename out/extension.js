@@ -494,6 +494,7 @@ function activate(context) {
     let autoRotateInProgress = false;
     let flushPendingInFlight = false;
     let lastAutoRotateAt = 0;
+    let lastAutoRotateInfo = { at: 0, fromEmail: null, toEmail: null };
     let lastNoCandidateNotifyAt = 0;
     let lastAccountQuotaCheckAt = 0;
     const candidateCooldownMap = new Map();
@@ -501,6 +502,13 @@ function activate(context) {
     let trajectoryChangeDisposable = null;
     let pendingWaitTimer = null;
     let autoRotatePollTimer = null;
+    const setPendingAutoRotate = (next) => {
+        const hadPending = Boolean(pendingAutoRotate);
+        pendingAutoRotate = next;
+        if (next || hadPending) {
+            dashboardProvider_1.DashboardProvider.refresh();
+        }
+    };
     const getAutoRotateConfig = () => {
         const cfg = vscode.workspace.getConfiguration('antigravityRelay');
         const rawThreshold = Number(cfg.get('autoRotateThreshold', 5));
@@ -581,7 +589,7 @@ function activate(context) {
         try {
             const cfg = getAutoRotateConfig();
             if (!cfg.enabled) {
-                pendingAutoRotate = null;
+                setPendingAutoRotate(null);
                 stopWaitingForTask();
                 return;
             }
@@ -591,7 +599,7 @@ function activate(context) {
             }
             const idx = accountManager_1.AccountManager.loadIndex();
             if (!idx.current_account_id || idx.current_account_id !== pendingAutoRotate.fromAccountId) {
-                pendingAutoRotate = null;
+                setPendingAutoRotate(null);
                 stopWaitingForTask();
                 return;
             }
@@ -599,7 +607,7 @@ function activate(context) {
                 return;
             }
             const snapshot = pendingAutoRotate;
-            pendingAutoRotate = null;
+            setPendingAutoRotate(null);
             stopWaitingForTask();
             console.log(`[Relay][AutoRotate] Running task finished; flushing deferred switch from ${snapshot.fromAccountId}`);
             await performAutoRotate(snapshot.fromAccountId, {
@@ -759,13 +767,13 @@ function activate(context) {
             // Final pre-switch check: avoid interrupting a task started while querying candidates
             const taskStateBeforeSwitch = await switcherProxy_1.SwitcherProxy.hasRunningCascadeTask(vscode);
             if (taskStateBeforeSwitch.busy) {
-                pendingAutoRotate = {
+                setPendingAutoRotate({
                     fromAccountId,
                     reasonLabel: triggerEval.label,
                     triggeredPct: triggerEval.pct,
                     groupId: triggerEval.groupId,
                     waitingNotified: true
-                };
+                });
                 appendWaitingStatusIndicator();
                 vscode.window.showInformationMessage((0, i18n_1.t)('autoRotateWaitingTask', triggerEval.label));
                 ensureWaitingForTaskWatcher();
@@ -791,6 +799,11 @@ function activate(context) {
                 restartBackend: cfg.restartBackend
             });
             lastAutoRotateAt = Date.now();
+            lastAutoRotateInfo = {
+                at: lastAutoRotateAt,
+                fromEmail: fromAccount.email || fromAccountId,
+                toEmail: best.account.email || best.account.id
+            };
             pendingAutoRotate = null;
             stopWaitingForTask();
             console.log(`[Relay][AutoRotate] Switched ${fromAccount.email} -> ${best.account.email} (${Math.round(best.pct)}% left | prev: ${triggerEval.label}, ipcUpdated=${hotRes.ipcUpdated})`);
@@ -818,7 +831,7 @@ function activate(context) {
         const cfg = getAutoRotateConfig();
         if (!cfg.enabled) {
             if (pendingAutoRotate) {
-                pendingAutoRotate = null;
+                setPendingAutoRotate(null);
                 stopWaitingForTask();
             }
             return;
@@ -829,7 +842,7 @@ function activate(context) {
         }
         if (evalRes.pct > cfg.threshold) {
             if (pendingAutoRotate && pendingAutoRotate.fromAccountId === account.id) {
-                pendingAutoRotate = null;
+                setPendingAutoRotate(null);
                 stopWaitingForTask();
             }
             return;
@@ -844,13 +857,13 @@ function activate(context) {
         const taskState = await switcherProxy_1.SwitcherProxy.hasRunningCascadeTask(vscode);
         if (taskState.busy) {
             const alreadyNotified = Boolean(pendingAutoRotate && pendingAutoRotate.fromAccountId === account.id && pendingAutoRotate.waitingNotified);
-            pendingAutoRotate = {
+            setPendingAutoRotate({
                 fromAccountId: account.id,
                 reasonLabel: evalRes.label,
                 triggeredPct: evalRes.pct,
                 groupId: evalRes.groupId,
                 waitingNotified: true
-            };
+            });
             appendWaitingStatusIndicator();
             if (!alreadyNotified) {
                 vscode.window.showInformationMessage((0, i18n_1.t)('autoRotateWaitingTask', evalRes.label));
@@ -858,7 +871,7 @@ function activate(context) {
             ensureWaitingForTaskWatcher();
             return;
         }
-        pendingAutoRotate = null;
+        setPendingAutoRotate(null);
         stopWaitingForTask();
         await performAutoRotate(account.id, evalRes);
     };
@@ -1385,7 +1398,7 @@ function activate(context) {
                     const index = accountManager_1.AccountManager.loadIndex();
                     index.current_account_id = accountId;
                     accountManager_1.AccountManager.saveIndex(index);
-                    pendingAutoRotate = null;
+                    setPendingAutoRotate(null);
                     stopWaitingForTask();
                     const targetDbPaths = getActiveDbPathsList();
                     const restartBackend = config.get('hotRestartLanguageServer', true);
@@ -2122,7 +2135,157 @@ function activate(context) {
             vscode.window.showErrorMessage(`Token stats refresh failed: ${e.message || e}`);
         }
     });
-    context.subscriptions.push(refreshCommand, addAccountCommand, switchAccountCommand, deleteAccountCommand, openDashboardCommand, refreshAccountCommand, refreshAllAccountsCommand, openSwitchLogsCommand, diagnoseEnvironmentCommand, refreshTokenStatsCommand);
+    let getAutoRotateStatusCommand = vscode.commands.registerCommand('antigravityRelay.getAutoRotateStatus', () => {
+        return {
+            ...getAutoRotateConfig(),
+            pending: Boolean(pendingAutoRotate),
+            reasonLabel: pendingAutoRotate ? pendingAutoRotate.reasonLabel : null,
+            fromAccountId: pendingAutoRotate ? pendingAutoRotate.fromAccountId : null,
+            inProgress: autoRotateInProgress,
+            lastRotatedAt: lastAutoRotateInfo.at,
+            lastFromEmail: lastAutoRotateInfo.fromEmail,
+            lastToEmail: lastAutoRotateInfo.toEmail
+        };
+    });
+    let importAccountsFromFolderCommand = vscode.commands.registerCommand('antigravityRelay.importAccountsFromFolder', async () => {
+        const selectedUris = await vscode.window.showOpenDialog({
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: false,
+            defaultUri: vscode.Uri.file(os.homedir()),
+            openLabel: 'Select Account Pool Folder'
+        });
+        if (!selectedUris || selectedUris.length === 0) {
+            return { imported: 0, skipped: 0, cancelled: true };
+        }
+        const selectedDir = selectedUris[0].fsPath;
+        const candidateFiles = [];
+        const excludedNames = new Set(['accounts.json', 'model_groups.json', 'token_stats_cache.json']);
+        const collectJsonFiles = (dirPath, excludeMetaNames) => {
+            if (!fs.existsSync(dirPath)) {
+                return;
+            }
+            let entries = [];
+            try {
+                entries = fs.readdirSync(dirPath, { withFileTypes: true });
+            }
+            catch {
+                return;
+            }
+            for (const entry of entries) {
+                if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.json')) {
+                    continue;
+                }
+                if (excludeMetaNames && excludedNames.has(entry.name.toLowerCase())) {
+                    continue;
+                }
+                candidateFiles.push(path.join(dirPath, entry.name));
+            }
+        };
+        collectJsonFiles(path.join(selectedDir, 'accounts'), false);
+        collectJsonFiles(selectedDir, true);
+        const index = accountManager_1.AccountManager.loadIndex();
+        const existingEmails = new Set((index.accounts || [])
+            .map(a => String(a.email || '').trim().toLowerCase())
+            .filter(Boolean));
+        const existingIds = new Set((index.accounts || [])
+            .map(a => String(a.id || '').trim())
+            .filter(Boolean));
+        let validFiles = 0;
+        let imported = 0;
+        let skipped = 0;
+        let firstImportedId = null;
+        for (const filePath of candidateFiles) {
+            let parsed;
+            try {
+                parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            }
+            catch {
+                continue;
+            }
+            if (!parsed || typeof parsed !== 'object' || typeof parsed.email !== 'string') {
+                continue;
+            }
+            const emailTrimmed = parsed.email.trim();
+            const tok = parsed.token;
+            if (!emailTrimmed || !tok || typeof tok !== 'object'
+                || typeof tok.access_token !== 'string' || !tok.access_token.trim()
+                || typeof tok.refresh_token !== 'string' || !tok.refresh_token.trim()) {
+                continue;
+            }
+            validFiles++;
+            const emailLower = emailTrimmed.toLowerCase();
+            if (existingEmails.has(emailLower)) {
+                skipped++;
+                continue;
+            }
+            let accountId = (typeof parsed.id === 'string' && /^[a-zA-Z0-9._-]+$/.test(parsed.id.trim()) && !existingIds.has(parsed.id.trim()))
+                ? parsed.id.trim()
+                : (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2) + Date.now().toString(36));
+            while (existingIds.has(accountId)) {
+                accountId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2) + Date.now().toString(36);
+            }
+            const now = Date.now();
+            const sanitizedAccount = {
+                id: accountId,
+                email: emailTrimmed,
+                name: typeof parsed.name === 'string' ? parsed.name : '',
+                created_at: typeof parsed.created_at === 'number' && Number.isFinite(parsed.created_at) ? parsed.created_at : now,
+                last_used: typeof parsed.last_used === 'number' && Number.isFinite(parsed.last_used) ? parsed.last_used : now,
+                disabled: Boolean(parsed.disabled),
+                token: {
+                    access_token: tok.access_token.trim(),
+                    refresh_token: tok.refresh_token.trim(),
+                    expiry_timestamp: typeof tok.expiry_timestamp === 'number' && Number.isFinite(tok.expiry_timestamp)
+                        ? tok.expiry_timestamp
+                        : Math.floor(now / 1000) + 3599,
+                    email: emailTrimmed
+                }
+            };
+            if (typeof tok.id_token === 'string' && tok.id_token.trim()) {
+                sanitizedAccount.token.id_token = tok.id_token.trim();
+            }
+            accountManager_1.AccountManager.saveAccount(sanitizedAccount);
+            existingEmails.add(emailLower);
+            existingIds.add(accountId);
+            if (!firstImportedId) {
+                firstImportedId = accountId;
+            }
+            imported++;
+        }
+        const srcModelGroups = path.join(selectedDir, 'model_groups.json');
+        const dstModelGroups = path.join(constants_1.DATA_DIR, 'model_groups.json');
+        try {
+            if (fs.existsSync(srcModelGroups) && !fs.existsSync(dstModelGroups)) {
+                if (!fs.existsSync(constants_1.DATA_DIR)) {
+                    fs.mkdirSync(constants_1.DATA_DIR, { recursive: true });
+                }
+                fs.copyFileSync(srcModelGroups, dstModelGroups);
+            }
+        }
+        catch (mgErr) {
+            console.warn('[Relay] Failed to copy model_groups.json during folder import:', mgErr);
+        }
+        if (imported > 0) {
+            const freshIndex = accountManager_1.AccountManager.loadIndex();
+            if (!freshIndex.current_account_id && firstImportedId) {
+                freshIndex.current_account_id = firstImportedId;
+            }
+            accountManager_1.AccountManager.saveIndex(freshIndex);
+            accountTreeProvider.refresh();
+            dashboardProvider_1.DashboardProvider.refresh();
+            await updateStatusBar();
+            vscode.window.showInformationMessage((0, i18n_1.t)('importAccountsSuccess', imported, skipped));
+        }
+        else if (validFiles === 0) {
+            vscode.window.showInformationMessage((0, i18n_1.t)('importAccountsInvalid'));
+        }
+        else {
+            vscode.window.showInformationMessage((0, i18n_1.t)('importAccountsNone'));
+        }
+        return { imported, skipped, cancelled: false };
+    });
+    context.subscriptions.push(refreshCommand, addAccountCommand, switchAccountCommand, deleteAccountCommand, openDashboardCommand, refreshAccountCommand, refreshAllAccountsCommand, openSwitchLogsCommand, diagnoseEnvironmentCommand, refreshTokenStatsCommand, getAutoRotateStatusCommand, importAccountsFromFolderCommand);
     // --- Startup sync with IDE live login state ---
     setTimeout(async () => {
         try {

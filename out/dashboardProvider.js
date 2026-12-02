@@ -76,7 +76,11 @@ class DashboardProvider {
         this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
         // Watch configuration changes and refresh UI
         vscode.workspace.onDidChangeConfiguration(e => {
-            if (e.affectsConfiguration('antigravityRelay.targetClient')) {
+            if (e.affectsConfiguration('antigravityRelay.targetClient') ||
+                e.affectsConfiguration('antigravityRelay.autoRotateQuota') ||
+                e.affectsConfiguration('antigravityRelay.autoRotateThreshold') ||
+                e.affectsConfiguration('antigravityRelay.autoRotateGroup') ||
+                e.affectsConfiguration('antigravityRelay.autoRotatePollSeconds')) {
                 this._update();
             }
         }, null, this._disposables);
@@ -188,6 +192,26 @@ class DashboardProvider {
                         await vscode.workspace.getConfiguration('antigravityRelay').update('targetClient', newTarget, vscode.ConfigurationTarget.Global);
                         this._update();
                         return;
+                    case 'importAccountsFromFolder':
+                        await vscode.commands.executeCommand('antigravityRelay.importAccountsFromFolder');
+                        this._update();
+                        return;
+                    case 'saveAutoRotateConfig': {
+                        const relayCfg = vscode.workspace.getConfiguration('antigravityRelay');
+                        const enabled = Boolean(message.autoRotateQuota);
+                        const rawThreshold = Number(message.autoRotateThreshold);
+                        const threshold = Math.max(0, Math.min(50, Number.isFinite(rawThreshold) ? Math.round(rawThreshold) : 5));
+                        const group = ['auto', 'claude', 'gemini'].includes(message.autoRotateGroup) ? message.autoRotateGroup : 'auto';
+                        const rawPoll = Number(message.autoRotatePollSeconds);
+                        const pollSeconds = Math.max(15, Math.min(300, Number.isFinite(rawPoll) ? Math.round(rawPoll) : 45));
+                        await relayCfg.update('autoRotateQuota', enabled, vscode.ConfigurationTarget.Global);
+                        await relayCfg.update('autoRotateThreshold', threshold, vscode.ConfigurationTarget.Global);
+                        await relayCfg.update('autoRotateGroup', group, vscode.ConfigurationTarget.Global);
+                        await relayCfg.update('autoRotatePollSeconds', pollSeconds, vscode.ConfigurationTarget.Global);
+                        vscode.window.showInformationMessage((0, i18n_1.t)('autoRotateUiSaved'));
+                        await this._update();
+                        return;
+                    }
                     case 'updateUiState':
                         // Persist UI state to index file
                         const uiIndex = accountManager_1.AccountManager.loadIndex();
@@ -247,9 +271,59 @@ class DashboardProvider {
             }
         }
     }
+    _escapeHtml(str) {
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+    _getDefaultAutoRotateStatus() {
+        let enabled = true;
+        let threshold = 5;
+        let group = 'auto';
+        let pollSeconds = 45;
+        try {
+            const cfg = vscode.workspace.getConfiguration('antigravityRelay');
+            enabled = cfg.get('autoRotateQuota', true);
+            threshold = cfg.get('autoRotateThreshold', 5);
+            group = cfg.get('autoRotateGroup', 'auto');
+            pollSeconds = cfg.get('autoRotatePollSeconds', 45);
+        }
+        catch (_) {
+            // Fallback to safe defaults when configuration API is unavailable
+        }
+        return {
+            enabled: Boolean(enabled),
+            threshold: Number.isFinite(Number(threshold)) ? Number(threshold) : 5,
+            group: ['auto', 'claude', 'gemini'].includes(group) ? group : 'auto',
+            pollSeconds: Number.isFinite(Number(pollSeconds)) ? Number(pollSeconds) : 45,
+            pending: false,
+            reasonLabel: null,
+            fromAccountId: null,
+            inProgress: false,
+            lastRotatedAt: 0,
+            lastFromEmail: null,
+            lastToEmail: null
+        };
+    }
+    async _getAutoRotateStatusSafe() {
+        const fallback = this._getDefaultAutoRotateStatus();
+        try {
+            const status = await vscode.commands.executeCommand('antigravityRelay.getAutoRotateStatus');
+            if (status && typeof status === 'object') {
+                return { ...fallback, ...status };
+            }
+        }
+        catch (_) {
+            // Safe fallback if command is not registered yet
+        }
+        return fallback;
+    }
     async _update() {
         const index = accountManager_1.AccountManager.loadIndex();
         const groupsConfig = modelGroupManager_1.ModelGroupManager.loadGroups();
+        const autoRotateStatus = await this._getAutoRotateStatusSafe();
         // === Phase 1: Immediate render (using in-memory cache and disk snapshot without network requests) ===
         const accountsDataPhase1 = index.accounts.map(acc => {
             const fullAcc = accountManager_1.AccountManager.loadAccount(acc.id);
@@ -265,7 +339,7 @@ class DashboardProvider {
             };
         });
         // Render UI immediately (cached/snapshotted accounts show full cards right away)
-        this._panel.webview.html = this._getHtmlForWebview(accountsDataPhase1, groupsConfig, index.ui_state || {});
+        this._panel.webview.html = this._getHtmlForWebview(accountsDataPhase1, groupsConfig, index.ui_state || {}, autoRotateStatus);
         // === Phase 2: Fetch latest quota for current account in background (if not in live cache) ===
         const currentAccPhase1 = accountsDataPhase1.find(acc => acc.isCurrent && acc.token);
         if (currentAccPhase1 && currentAccPhase1.token) {
@@ -276,7 +350,7 @@ class DashboardProvider {
                     if (freshQuota && !freshQuota.is_error && index.current_account_id) {
                         accountManager_1.AccountManager.saveAccountQuota(index.current_account_id, freshQuota);
                     }
-                    this._postState();
+                    await this._postState();
                 }
                 catch (e) {
                     if (e.response && e.response.status === 401) {
@@ -289,8 +363,9 @@ class DashboardProvider {
     /**
      * Collect latest status of all accounts and push to frontend
      */
-    _postState() {
+    async _postState() {
         const index = accountManager_1.AccountManager.loadIndex();
+        const autoRotateStatus = await this._getAutoRotateStatusSafe();
         const accountsData = index.accounts.map(acc => {
             const fullAcc = accountManager_1.AccountManager.loadAccount(acc.id);
             let quota = null;
@@ -305,15 +380,38 @@ class DashboardProvider {
         });
         this._panel.webview.postMessage({
             command: 'updateAccounts',
-            accounts: accountsData
+            accounts: accountsData,
+            autoRotateStatus
         });
     }
-    _getHtmlForWebview(accountsData, groupsConfig, uiState = {}) {
+    _getHtmlForWebview(accountsData, groupsConfig, uiState = {}, autoRotateStatus = null) {
         const accountsJson = JSON.stringify(accountsData);
         const groupsJson = JSON.stringify(groupsConfig);
         const translationsJson = JSON.stringify((0, i18n_1.getTranslations)());
         const uiStateJson = JSON.stringify(uiState);
         const targetClientConfig = vscode.workspace.getConfiguration('antigravityRelay').get('targetClient') || 'all';
+        const arStatus = autoRotateStatus && typeof autoRotateStatus === 'object'
+            ? { ...this._getDefaultAutoRotateStatus(), ...autoRotateStatus }
+            : this._getDefaultAutoRotateStatus();
+        const autoRotateJson = JSON.stringify(arStatus).replace(/</g, '\\u003c');
+        let arPillClass = 'disabled';
+        let arPillText = 'Disabled';
+        if (arStatus.inProgress) {
+            arPillClass = 'switching';
+            arPillText = 'Switching...';
+        }
+        else if (arStatus.pending) {
+            arPillClass = 'waiting';
+            const reason = arStatus.reasonLabel ? this._escapeHtml(arStatus.reasonLabel) : 'active task';
+            arPillText = `⏳ Waiting for task (${reason})`;
+        }
+        else if (arStatus.enabled) {
+            arPillClass = 'active';
+            arPillText = 'Active';
+        }
+        const arLastSwitchHtml = arStatus.lastRotatedAt > 0
+            ? `Last switch: ${this._escapeHtml(arStatus.lastFromEmail || '?')} → ${this._escapeHtml(arStatus.lastToEmail || '?')} (${new Date(arStatus.lastRotatedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })})`
+            : '';
         return `<!DOCTYPE html>
             <html lang="en">
             <head>
@@ -1546,6 +1644,100 @@ class DashboardProvider {
                         height: 14px;
                         display: block;
                     }
+
+                    /* Auto-Rotate Relay Compact Panel */
+                    .auto-rotate-card {
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        flex-wrap: wrap;
+                        gap: 10px;
+                        padding: 8px 12px;
+                        margin-bottom: 12px;
+                        background: var(--bg-card);
+                        border: 1px solid var(--border-color);
+                        border-radius: 8px;
+                    }
+                    .auto-rotate-status-wrap {
+                        display: flex;
+                        align-items: center;
+                        flex-wrap: wrap;
+                        gap: 8px;
+                    }
+                    .auto-rotate-title {
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: var(--text-primary);
+                        display: inline-flex;
+                        align-items: center;
+                        gap: 4px;
+                    }
+                    .relay-pill {
+                        display: inline-flex;
+                        align-items: center;
+                        gap: 4px;
+                        padding: 2px 8px;
+                        border-radius: 999px;
+                        font-size: 11px;
+                        font-weight: 600;
+                        border: 1px solid transparent;
+                    }
+                    .relay-pill.active {
+                        background: rgba(20, 184, 166, 0.14);
+                        color: var(--primary-teal);
+                        border-color: rgba(20, 184, 166, 0.4);
+                    }
+                    .relay-pill.disabled {
+                        background: rgba(127, 127, 127, 0.12);
+                        color: var(--text-secondary);
+                        border-color: var(--border-color);
+                    }
+                    .relay-pill.waiting {
+                        background: rgba(251, 191, 36, 0.14);
+                        color: #fbbf24;
+                        border-color: rgba(251, 191, 36, 0.4);
+                    }
+                    .relay-pill.switching {
+                        background: rgba(14, 165, 233, 0.16);
+                        color: var(--primary-blue);
+                        border-color: rgba(14, 165, 233, 0.45);
+                    }
+                    .auto-rotate-last {
+                        font-size: 11px;
+                        color: var(--text-secondary);
+                    }
+                    .auto-rotate-controls {
+                        display: flex;
+                        align-items: center;
+                        flex-wrap: wrap;
+                        gap: 10px;
+                    }
+                    .relay-control {
+                        display: inline-flex;
+                        align-items: center;
+                        gap: 4px;
+                        font-size: 11px;
+                        color: var(--text-secondary);
+                    }
+                    .relay-num-input {
+                        width: 48px;
+                        padding: 3px 6px;
+                        font-size: 12px;
+                        border-radius: 6px;
+                        border: 1px solid var(--border-color);
+                        background: var(--vscode-input-background);
+                        color: var(--vscode-input-foreground);
+                        outline: none;
+                    }
+                    .relay-select {
+                        padding: 3px 6px;
+                        font-size: 12px;
+                        border-radius: 6px;
+                        border: 1px solid var(--border-color);
+                        background: var(--vscode-input-background);
+                        color: var(--vscode-input-foreground);
+                        outline: none;
+                    }
                 </style>
             </head>
             <body>
@@ -1568,6 +1760,7 @@ class DashboardProvider {
                             <button class="secondary" onclick="openTokenLoginModal()">🔑 ${(0, i18n_1.t)('tokenLoginBtn')}</button>
                             <button class="secondary" onclick="batchExport()">📦 ${(0, i18n_1.t)('batchExportBtn')}</button>
                             <button class="secondary" onclick="openBatchImportModal()">📥 ${(0, i18n_1.t)('batchImportBtn')}</button>
+                            <button class="secondary" onclick="importAccountsFromFolder()">📂 Import Folder...</button>
                             <button class="secondary" onclick="refreshAll()">${(0, i18n_1.t)('refreshAll')}</button>
                         </div>
                         <div class="header-actions">
@@ -1595,6 +1788,40 @@ class DashboardProvider {
                     </div>
                 </div>
                 
+                <!-- Auto-Rotate Relay Card -->
+                <div class="auto-rotate-card" id="autoRotateCard">
+                    <div class="auto-rotate-status-wrap">
+                        <span class="auto-rotate-title">⚡ Auto-Rotate Relay</span>
+                        <span class="relay-pill ${arPillClass}" id="autoRotateStatusPill">${arPillText}</span>
+                        <span class="auto-rotate-last" id="autoRotateLastSwitch">${arLastSwitchHtml}</span>
+                    </div>
+                    <div class="auto-rotate-controls">
+                        <label class="relay-control">
+                            <input type="checkbox" id="autoRotateQuotaInput" ${arStatus.enabled ? 'checked' : ''} onchange="saveAutoRotateConfig()">
+                            <span>Active</span>
+                        </label>
+                        <label class="relay-control">
+                            <span>Threshold</span>
+                            <input type="number" id="autoRotateThresholdInput" class="relay-num-input" min="0" max="50" value="${arStatus.threshold}">
+                            <span>%</span>
+                        </label>
+                        <label class="relay-control">
+                            <span>Group</span>
+                            <select id="autoRotateGroupSelect" class="relay-select">
+                                <option value="auto"${arStatus.group === 'auto' ? ' selected' : ''}>auto</option>
+                                <option value="claude"${arStatus.group === 'claude' ? ' selected' : ''}>claude</option>
+                                <option value="gemini"${arStatus.group === 'gemini' ? ' selected' : ''}>gemini</option>
+                            </select>
+                        </label>
+                        <label class="relay-control">
+                            <span>Poll</span>
+                            <input type="number" id="autoRotatePollSecondsInput" class="relay-num-input" min="15" max="300" value="${arStatus.pollSeconds}">
+                            <span>s</span>
+                        </label>
+                        <button class="blue" style="padding: 4px 10px; font-size: 11px;" onclick="saveAutoRotateConfig()">Save</button>
+                    </div>
+                </div>
+
                 <!-- Global Tooltip Element -->
                 <div id="custom-global-tooltip"></div>
 
@@ -1882,6 +2109,7 @@ class DashboardProvider {
                     let accounts = ${accountsJson};
                     let groupsConfig = ${groupsJson};
                     let initialTargetClient = "${targetClientConfig}";
+                    let autoRotateStatus = ${autoRotateJson};
 
                     function msg(key, ...args) {
                         let text = translations[key] || key;
@@ -1972,6 +2200,71 @@ class DashboardProvider {
                         vscode.postMessage({ command: 'setTargetClient', value: value });
                     }
 
+                    function importAccountsFromFolder() {
+                        vscode.postMessage({ command: 'importAccountsFromFolder' });
+                    }
+
+                    function saveAutoRotateConfig() {
+                        const quotaEl = document.getElementById('autoRotateQuotaInput');
+                        const thresholdEl = document.getElementById('autoRotateThresholdInput');
+                        const groupEl = document.getElementById('autoRotateGroupSelect');
+                        const pollEl = document.getElementById('autoRotatePollSecondsInput');
+                        const rawThreshold = thresholdEl ? Number(thresholdEl.value) : 5;
+                        const threshold = Math.max(0, Math.min(50, Number.isFinite(rawThreshold) ? Math.round(rawThreshold) : 5));
+                        const rawPoll = pollEl ? Number(pollEl.value) : 45;
+                        const pollSeconds = Math.max(15, Math.min(300, Number.isFinite(rawPoll) ? Math.round(rawPoll) : 45));
+                        const group = groupEl ? groupEl.value : 'auto';
+                        const enabled = quotaEl ? Boolean(quotaEl.checked) : true;
+                        if (thresholdEl) thresholdEl.value = String(threshold);
+                        if (pollEl) pollEl.value = String(pollSeconds);
+                        vscode.postMessage({
+                            command: 'saveAutoRotateConfig',
+                            autoRotateQuota: enabled,
+                            autoRotateThreshold: threshold,
+                            autoRotateGroup: group,
+                            autoRotatePollSeconds: pollSeconds
+                        });
+                    }
+
+                    function renderAutoRotateStatus(status) {
+                        if (!status || typeof status !== 'object') return;
+                        autoRotateStatus = status;
+                        const pill = document.getElementById('autoRotateStatusPill');
+                        if (pill) {
+                            let cls = 'disabled';
+                            let txt = 'Disabled';
+                            if (status.inProgress) {
+                                cls = 'switching';
+                                txt = 'Switching...';
+                            } else if (status.pending) {
+                                cls = 'waiting';
+                                txt = '⏳ Waiting for task (' + (status.reasonLabel || 'active task') + ')';
+                            } else if (status.enabled) {
+                                cls = 'active';
+                                txt = 'Active';
+                            }
+                            pill.className = 'relay-pill ' + cls;
+                            pill.textContent = txt;
+                        }
+                        const lastEl = document.getElementById('autoRotateLastSwitch');
+                        if (lastEl) {
+                            if (status.lastRotatedAt && status.lastRotatedAt > 0) {
+                                const timeStr = new Date(status.lastRotatedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+                                lastEl.textContent = 'Last switch: ' + (status.lastFromEmail || '?') + ' → ' + (status.lastToEmail || '?') + ' (' + timeStr + ')';
+                            } else {
+                                lastEl.textContent = '';
+                            }
+                        }
+                        const quotaEl = document.getElementById('autoRotateQuotaInput');
+                        if (quotaEl) quotaEl.checked = Boolean(status.enabled);
+                        const thresholdEl = document.getElementById('autoRotateThresholdInput');
+                        if (thresholdEl && status.threshold !== undefined) thresholdEl.value = String(status.threshold);
+                        const groupEl = document.getElementById('autoRotateGroupSelect');
+                        if (groupEl && status.group) groupEl.value = status.group;
+                        const pollEl = document.getElementById('autoRotatePollSecondsInput');
+                        if (pollEl && status.pollSeconds !== undefined) pollEl.value = String(status.pollSeconds);
+                    }
+
                     // Listen for messages from extension
                     window.addEventListener('message', event => {
                         const message = event.data;
@@ -1986,6 +2279,9 @@ class DashboardProvider {
                         } else if (message.command === 'updateAccounts') {
                             // Phase 2: Background quota data received, update UI seamlessly
                             accounts = message.accounts;
+                            if (message.autoRotateStatus) {
+                                renderAutoRotateStatus(message.autoRotateStatus);
+                            }
                             render();
                             renderListView();
                         } else if (message.command === 'tokenStatsData') {
@@ -2000,6 +2296,7 @@ class DashboardProvider {
                     if (targetClientSelect) {
                         targetClientSelect.value = initialTargetClient;
                     }
+                    renderAutoRotateStatus(autoRotateStatus);
 
                     function switchView(view) {
                         currentView = view;

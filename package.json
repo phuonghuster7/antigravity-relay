@@ -1,0 +1,202 @@
+{
+	"name": "antigravity-relay",
+	"displayName": "Antigravity Relay",
+	"description": "%extension.description%",
+	"version": "1.0.0",
+	"publisher": "phuonghuster7",
+	"license": "MIT",
+	"icon": "resources/icon.png",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/phuonghuster7/antigravity-relay.git"
+	},
+	"homepage": "https://github.com/phuonghuster7/antigravity-relay#readme",
+	"bugs": {
+		"url": "https://github.com/phuonghuster7/antigravity-relay/issues"
+	},
+	"engines": {
+		"vscode": "^1.80.0"
+	},
+	"categories": [
+		"Other"
+	],
+	"activationEvents": [
+		"onStartupFinished"
+	],
+	"main": "./out/extension.js",
+	"contributes": {
+		"commands": [
+			{
+				"command": "antigravityRelay.refreshAccounts",
+				"title": "%command.refreshAccounts%",
+				"icon": "$(refresh)"
+			},
+			{
+				"command": "antigravityRelay.switchAccount",
+				"title": "%command.switchAccount%"
+			},
+			{
+				"command": "antigravityRelay.refreshAccount",
+				"title": "%command.refreshAccount%"
+			},
+			{
+				"command": "antigravityRelay.refreshAllAccounts",
+				"title": "%command.refreshAllAccounts%"
+			},
+			{
+				"command": "antigravityRelay.openDashboard",
+				"title": "%command.openDashboard%"
+			},
+			{
+				"command": "antigravityRelay.addAccount",
+				"title": "%command.addAccount%",
+				"icon": "$(add)"
+			},
+			{
+				"command": "antigravityRelay.openSwitchLogs",
+				"title": "%command.openSwitchLogs%"
+			},
+			{
+				"command": "antigravityRelay.diagnoseEnvironment",
+				"title": "%command.diagnoseEnvironment%"
+			},
+			{
+				"command": "antigravityRelay.refreshTokenStats",
+				"title": "%command.refreshTokenStats%",
+				"icon": "$(graph)"
+			},
+			{
+				"command": "antigravityRelay.loginWithToken",
+				"title": "Antigravity Relay: Login with Refresh Token",
+				"icon": "$(key)"
+			},
+			{
+				"command": "antigravityRelay.exportToken",
+				"title": "Antigravity Relay: Export Refresh Token",
+				"icon": "$(export)"
+			},
+			{
+				"command": "antigravityRelay.batchExportTokens",
+				"title": "Antigravity Relay: Batch Export All Tokens",
+				"icon": "$(export)"
+			},
+			{
+				"command": "antigravityRelay.batchImportTokens",
+				"title": "Antigravity Relay: Batch Import Tokens",
+				"icon": "$(import)"
+			}
+		],
+		"configuration": {
+			"title": "Antigravity Relay",
+			"properties": {
+				"antigravityRelay.autoRefreshInterval": {
+					"type": "integer",
+					"default": 5,
+					"minimum": 1,
+					"maximum": 60,
+					"description": "%config.autoRefreshInterval.description%"
+				},
+				"antigravityRelay.switchMode": {
+					"type": "string",
+					"enum": [
+						"hot",
+						"safe",
+						"advanced"
+					],
+					"default": "hot",
+					"description": "%config.switchMode.description%"
+				},
+				"antigravityRelay.hotRestartLanguageServer": {
+					"type": "boolean",
+					"default": true,
+					"description": "%config.hotRestartLanguageServer.description%"
+				},
+				"antigravityRelay.autoRotateQuota": {
+					"type": "boolean",
+					"default": true,
+					"description": "%config.autoRotateQuota.description%"
+				},
+				"antigravityRelay.autoRotateThreshold": {
+					"type": "integer",
+					"default": 5,
+					"minimum": 0,
+					"maximum": 50,
+					"description": "%config.autoRotateThreshold.description%"
+				},
+				"antigravityRelay.autoRotateGroup": {
+					"type": "string",
+					"enum": [
+						"auto",
+						"claude",
+						"gemini"
+					],
+					"default": "auto",
+					"description": "%config.autoRotateGroup.description%"
+				},
+				"antigravityRelay.autoRotatePollSeconds": {
+					"type": "integer",
+					"default": 45,
+					"minimum": 15,
+					"maximum": 300,
+					"description": "%config.autoRotatePollSeconds.description%"
+				},
+				"antigravityRelay.targetClient": {
+					"type": "string",
+					"enum": [
+						"all",
+						"ide",
+						"app_cli"
+					],
+					"enumDescriptions": [
+						"%config.targetClient.all.description%",
+						"%config.targetClient.ide.description%",
+						"%config.targetClient.app_cli.description%"
+					],
+					"default": "all",
+					"description": "%config.targetClient.description%"
+				},
+				"antigravityRelay.databasePathOverride": {
+					"type": "string",
+					"default": "",
+					"description": "%config.databasePathOverride.description%"
+				},
+				"antigravityRelay.antigravityExecutablePath": {
+					"type": "object",
+					"properties": {
+						"win32": {
+							"type": "string",
+							"default": "",
+							"description": "%config.antigravityExecutablePath.win32.description%"
+						},
+						"darwin": {
+							"type": "string",
+							"default": "",
+							"description": "%config.antigravityExecutablePath.darwin.description%"
+						},
+						"linux": {
+							"type": "string",
+							"default": "",
+							"description": "%config.antigravityExecutablePath.linux.description%"
+						}
+					}
+				},
+				"antigravityRelay.processWaitSeconds": {
+					"type": "integer",
+					"default": 10,
+					"minimum": 5,
+					"maximum": 60,
+					"description": "%config.processWaitSeconds.description%"
+				}
+			}
+		}
+	},
+	"scripts": {
+		"check": "node -e \"const fs=require('fs'),p=require('path'),cp=require('child_process');for(const f of fs.readdirSync('out'))if(f.endsWith('.js'))cp.execFileSync(process.execPath,['-c',path.join('out',f)],{stdio:'inherit'});\"",
+		"package": "vsce package"
+	},
+	"devDependencies": {},
+	"dependencies": {
+		"axios": "^1.4.0",
+		"sql.js": "^1.14.1"
+	}
+}

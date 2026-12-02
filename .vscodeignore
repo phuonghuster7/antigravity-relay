@@ -1,0 +1,17 @@
+.git/
+.git/**
+.gitignore
+.vscode/**
+test*
+tests/**
+test/**
+src/**
+*.bak
+**/*.bak
+*.js.map
+**/*.js.map
+**/*.vsix
+**/*.log
+README*.bak
+.DS_Store
+Thumbs.db

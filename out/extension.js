@@ -491,17 +491,23 @@ function activate(context) {
     const CANDIDATE_LOW_COOLDOWN_MS = 5 * 60 * 1000;
     const CANDIDATE_ERR_COOLDOWN_MS = 15 * 60 * 1000;
     const NO_CANDIDATE_NOTIFY_COOLDOWN_MS = 5 * 60 * 1000;
+    const MAX_AUTO_ROTATES_WINDOW_MS = 60 * 60 * 1000;
+    const CAP_NOTIFY_COOLDOWN_MS = 5 * 60 * 1000;
+    const MAX_LIVE_PROBES_PER_ROTATE = 3;
     let autoRotateInProgress = false;
     let flushPendingInFlight = false;
     let lastAutoRotateAt = 0;
     let lastAutoRotateInfo = { at: 0, fromEmail: null, toEmail: null };
     let lastNoCandidateNotifyAt = 0;
+    let lastHourlyCapNotifyAt = 0;
     let lastAccountQuotaCheckAt = 0;
+    let autoRotateTimestamps = [];
     const candidateCooldownMap = new Map();
     let pendingAutoRotate = null;
     let trajectoryChangeDisposable = null;
     let pendingWaitTimer = null;
     let autoRotatePollTimer = null;
+    let autoRotatePollGen = 0;
     const setPendingAutoRotate = (next) => {
         const hadPending = Boolean(pendingAutoRotate);
         pendingAutoRotate = next;
@@ -509,16 +515,78 @@ function activate(context) {
             dashboardProvider_1.DashboardProvider.refresh();
         }
     };
+    const pruneAutoRotateTimestamps = (now = Date.now()) => {
+        autoRotateTimestamps = autoRotateTimestamps.filter(ts => now - ts < MAX_AUTO_ROTATES_WINDOW_MS);
+        return autoRotateTimestamps;
+    };
+    const checkHourlyRotationCap = (cfg) => {
+        const now = Date.now();
+        const recent = pruneAutoRotateTimestamps(now);
+        if (cfg.maxPerHour > 0 && recent.length >= cfg.maxPerHour) {
+            console.warn(`[Relay][AutoRotate] Hourly rotation cap reached (${recent.length}/${cfg.maxPerHour}); skipping auto-rotation.`);
+            if (now - lastHourlyCapNotifyAt >= CAP_NOTIFY_COOLDOWN_MS) {
+                lastHourlyCapNotifyAt = now;
+                vscode.window.showWarningMessage((0, i18n_1.t)('autoRotateCapReached', recent.length, cfg.maxPerHour));
+            }
+            return true;
+        }
+        return false;
+    };
     const getAutoRotateConfig = () => {
         const cfg = vscode.workspace.getConfiguration('antigravityRelay');
         const rawThreshold = Number(cfg.get('autoRotateThreshold', 5));
         const rawPoll = Number(cfg.get('autoRotatePollSeconds', 45));
+        const rawMaxPerHour = Number(cfg.get('maxAutoRotatesPerHour', 6));
         return {
             enabled: Boolean(cfg.get('autoRotateQuota', true)),
             threshold: Number.isFinite(rawThreshold) ? Math.max(0, Math.min(50, rawThreshold)) : 5,
             groupPref: cfg.get('autoRotateGroup', 'auto'),
             pollSeconds: Number.isFinite(rawPoll) ? Math.max(15, Math.min(300, rawPoll)) : 45,
+            maxPerHour: Number.isFinite(rawMaxPerHour) ? Math.max(0, Math.min(30, Math.floor(rawMaxPerHour))) : 6,
             restartBackend: cfg.get('hotRestartLanguageServer', true)
+        };
+    };
+    const evaluateCachedRelaySummary = (summary, groupPref, triggerEval) => {
+        if (!summary) {
+            return null;
+        }
+        if (summary.is_forbidden) {
+            return {
+                pct: 0,
+                blockingResetAtMs: Number(summary.blocking_reset_at) || 0,
+                isForbidden: true
+            };
+        }
+        let bucketKey = 'all';
+        if (groupPref === 'claude') {
+            bucketKey = 'claude';
+        }
+        else if (groupPref === 'gemini') {
+            bucketKey = 'gemini';
+        }
+        else if (groupPref === 'auto' && triggerEval && triggerEval.groupId) {
+            const gid = String(triggerEval.groupId).toLowerCase();
+            if (gid.includes('claude') || gid.includes('3p')) {
+                bucketKey = 'claude';
+            }
+            else if (gid.includes('gemini')) {
+                bucketKey = 'gemini';
+            }
+        }
+        const groups = summary.groups || {};
+        const groupSummary = groups[bucketKey] || groups.all;
+        const pct = groupSummary && typeof groupSummary.min_effective_pct === 'number'
+            ? groupSummary.min_effective_pct
+            : (groupSummary && typeof groupSummary.effectivePct === 'number'
+                ? groupSummary.effectivePct
+                : (typeof summary.min_effective_pct === 'number' ? summary.min_effective_pct : null));
+        const blockingResetAtMs = (groupSummary && typeof groupSummary.blockingResetAtMs === 'number' && groupSummary.blockingResetAtMs > 0)
+            ? groupSummary.blockingResetAtMs
+            : (Number(summary.blocking_reset_at) || 0);
+        return {
+            pct,
+            blockingResetAtMs,
+            isForbidden: false
         };
     };
     const matchesGroupPref = (rg, groupPref) => {
@@ -649,6 +717,9 @@ function activate(context) {
             if (!cfg.enabled) {
                 return false;
             }
+            if (checkHourlyRotationCap(cfg)) {
+                return false;
+            }
             const index = accountManager_1.AccountManager.loadIndex();
             let fromAccount;
             try {
@@ -659,13 +730,10 @@ function activate(context) {
             }
             const groupsConfig = modelGroupManager_1.ModelGroupManager.loadGroups();
             const now = Date.now();
-            const candidates = [];
+            const tier1 = [];
+            const tier2 = [];
             for (const meta of (index.accounts || [])) {
                 if (!meta || !meta.id || meta.id === fromAccountId) {
-                    continue;
-                }
-                const cdUntil = candidateCooldownMap.get(meta.id) || 0;
-                if (cdUntil > now) {
                     continue;
                 }
                 let candAcc;
@@ -678,6 +746,90 @@ function activate(context) {
                 if (!candAcc || candAcc.disabled || !candAcc.token) {
                     continue;
                 }
+                const summary = typeof accountManager_1.AccountManager.getAccountRelaySummary === 'function'
+                    ? accountManager_1.AccountManager.getAccountRelaySummary(candAcc)
+                    : null;
+                const cachedEval = evaluateCachedRelaySummary(summary, cfg.groupPref, triggerEval);
+                const blockingResetAtMs = cachedEval ? cachedEval.blockingResetAtMs : 0;
+                const fetchedAt = (candAcc.cached_quota && typeof candAcc.cached_quota.fetched_at === 'number')
+                    ? candAcc.cached_quota.fetched_at
+                    : 0;
+                const lastUsed = typeof candAcc.last_used === 'number' ? candAcc.last_used : 0;
+                if (summary && cachedEval && (cachedEval.isForbidden || (typeof cachedEval.pct === 'number' && cachedEval.pct <= cfg.threshold)) && blockingResetAtMs > now) {
+                    candidateCooldownMap.set(candAcc.id, Math.min(blockingResetAtMs + 5000, now + 30 * 60 * 1000));
+                    continue;
+                }
+                let dueForResetRefresh = false;
+                if (blockingResetAtMs > 0 && blockingResetAtMs <= now) {
+                    candidateCooldownMap.delete(candAcc.id);
+                    dueForResetRefresh = true;
+                }
+                const cdUntil = candidateCooldownMap.get(candAcc.id) || 0;
+                if (cdUntil > now) {
+                    continue;
+                }
+                if (!dueForResetRefresh && summary && cachedEval && !cachedEval.isForbidden && typeof cachedEval.pct === 'number' && cachedEval.pct > cfg.threshold) {
+                    tier1.push({
+                        account: candAcc,
+                        cachedPct: cachedEval.pct,
+                        blockingResetAtMs,
+                        fetchedAt,
+                        lastUsed
+                    });
+                }
+                else {
+                    tier2.push({
+                        account: candAcc,
+                        cachedPct: cachedEval && typeof cachedEval.pct === 'number' ? cachedEval.pct : -1,
+                        blockingResetAtMs,
+                        fetchedAt,
+                        lastUsed
+                    });
+                }
+            }
+            tier1.sort((a, b) => {
+                const bucketA = a.cachedPct > 50 ? 1 : 0;
+                const bucketB = b.cachedPct > 50 ? 1 : 0;
+                if (bucketA !== bucketB) {
+                    return bucketB - bucketA;
+                }
+                const unusedA = a.lastUsed === 0 ? 1 : 0;
+                const unusedB = b.lastUsed === 0 ? 1 : 0;
+                if (unusedA !== unusedB) {
+                    return unusedB - unusedA;
+                }
+                const expA = a.blockingResetAtMs > now ? a.blockingResetAtMs : Number.MAX_SAFE_INTEGER;
+                const expB = b.blockingResetAtMs > now ? b.blockingResetAtMs : Number.MAX_SAFE_INTEGER;
+                if (expA !== expB) {
+                    return expA - expB;
+                }
+                if (Math.abs(b.cachedPct - a.cachedPct) > 0.01) {
+                    return b.cachedPct - a.cachedPct;
+                }
+                return b.fetchedAt - a.fetchedAt;
+            });
+            tier2.sort((a, b) => {
+                const unusedA = a.lastUsed === 0 ? 1 : 0;
+                const unusedB = b.lastUsed === 0 ? 1 : 0;
+                if (unusedA !== unusedB) {
+                    return unusedB - unusedA;
+                }
+                const resetA = a.blockingResetAtMs > 0 ? a.blockingResetAtMs : Number.MAX_SAFE_INTEGER;
+                const resetB = b.blockingResetAtMs > 0 ? b.blockingResetAtMs : Number.MAX_SAFE_INTEGER;
+                if (resetA !== resetB) {
+                    return resetA - resetB;
+                }
+                return a.lastUsed - b.lastUsed;
+            });
+            const orderedCandidates = [...tier1, ...tier2];
+            let best = null;
+            let probeCount = 0;
+            for (const cand of orderedCandidates) {
+                if (probeCount >= MAX_LIVE_PROBES_PER_ROTATE) {
+                    break;
+                }
+                probeCount++;
+                const candAcc = cand.account;
                 let candToken;
                 try {
                     candToken = await ensureValidAccountToken(candAcc);
@@ -720,6 +872,9 @@ function activate(context) {
                     candQuota = accountManager_1.AccountManager.normalizeQuotaData(candQuota);
                 }
                 if (!candQuota || candQuota.is_forbidden || candQuota.is_error) {
+                    if (candQuota && candQuota.is_forbidden) {
+                        accountManager_1.AccountManager.saveAccountQuota(candAcc.id, candQuota);
+                    }
                     candidateCooldownMap.set(candAcc.id, Date.now() + CANDIDATE_ERR_COOLDOWN_MS);
                     continue;
                 }
@@ -739,17 +894,26 @@ function activate(context) {
                     }
                 }
                 if (candPct === null || candPct <= cfg.threshold) {
-                    candidateCooldownMap.set(candAcc.id, Date.now() + CANDIDATE_LOW_COOLDOWN_MS);
+                    const updatedSummary = typeof accountManager_1.AccountManager.getAccountRelaySummary === 'function'
+                        ? accountManager_1.AccountManager.getAccountRelaySummary(candAcc)
+                        : null;
+                    const updatedEval = evaluateCachedRelaySummary(updatedSummary, cfg.groupPref, triggerEval);
+                    const resetAt = updatedEval ? updatedEval.blockingResetAtMs : 0;
+                    const cdTarget = resetAt > Date.now()
+                        ? Math.min(resetAt + 5000, Date.now() + 30 * 60 * 1000)
+                        : Date.now() + CANDIDATE_LOW_COOLDOWN_MS;
+                    candidateCooldownMap.set(candAcc.id, cdTarget);
                     continue;
                 }
-                candidates.push({
+                best = {
                     account: candAcc,
                     token: candToken,
                     pct: candPct,
                     lastUsed: candAcc.last_used || 0
-                });
+                };
+                break;
             }
-            if (candidates.length === 0) {
+            if (!best) {
                 console.warn(`[Relay][AutoRotate] No backup account with quota > ${cfg.threshold}% found.`);
                 if (Date.now() - lastNoCandidateNotifyAt >= NO_CANDIDATE_NOTIFY_COOLDOWN_MS) {
                     lastNoCandidateNotifyAt = Date.now();
@@ -757,13 +921,6 @@ function activate(context) {
                 }
                 return false;
             }
-            candidates.sort((a, b) => {
-                if (Math.abs(b.pct - a.pct) > 0.01) {
-                    return b.pct - a.pct;
-                }
-                return a.lastUsed - b.lastUsed;
-            });
-            const best = candidates[0];
             // Final pre-switch check: avoid interrupting a task started while querying candidates
             const taskStateBeforeSwitch = await switcherProxy_1.SwitcherProxy.hasRunningCascadeTask(vscode);
             if (taskStateBeforeSwitch.busy) {
@@ -798,12 +955,24 @@ function activate(context) {
                 systemCredential: best.account.system_credential,
                 restartBackend: cfg.restartBackend
             });
-            lastAutoRotateAt = Date.now();
+            const rotatedAt = Date.now();
+            lastAutoRotateAt = rotatedAt;
+            autoRotateTimestamps.push(rotatedAt);
+            pruneAutoRotateTimestamps(rotatedAt);
             lastAutoRotateInfo = {
-                at: lastAutoRotateAt,
+                at: rotatedAt,
                 fromEmail: fromAccount.email || fromAccountId,
                 toEmail: best.account.email || best.account.id
             };
+            const postIndex = accountManager_1.AccountManager.loadIndex();
+            if (Array.isArray(postIndex.accounts)) {
+                const fromIdx = postIndex.accounts.findIndex(a => a && a.id === fromAccountId);
+                if (fromIdx >= 0) {
+                    const [exhaustedEntry] = postIndex.accounts.splice(fromIdx, 1);
+                    postIndex.accounts.push(exhaustedEntry);
+                    accountManager_1.AccountManager.saveIndex(postIndex);
+                }
+            }
             pendingAutoRotate = null;
             stopWaitingForTask();
             console.log(`[Relay][AutoRotate] Switched ${fromAccount.email} -> ${best.account.email} (${Math.round(best.pct)}% left | prev: ${triggerEval.label}, ipcUpdated=${hotRes.ipcUpdated})`);
@@ -852,6 +1021,9 @@ function activate(context) {
         }
         if (Date.now() - lastAutoRotateAt < AUTO_ROTATE_COOLDOWN_MS) {
             console.log(`[Relay][AutoRotate] Cooldown active (${Math.ceil((AUTO_ROTATE_COOLDOWN_MS - (Date.now() - lastAutoRotateAt)) / 1000)}s left), skipping immediate switch.`);
+            return;
+        }
+        if (checkHourlyRotationCap(cfg)) {
             return;
         }
         const taskState = await switcherProxy_1.SwitcherProxy.hasRunningCascadeTask(vscode);
@@ -1167,8 +1339,9 @@ function activate(context) {
         }
     }
     function setupAutoRotatePoll() {
+        autoRotatePollGen++;
         if (autoRotatePollTimer) {
-            clearInterval(autoRotatePollTimer);
+            clearTimeout(autoRotatePollTimer);
             autoRotatePollTimer = null;
         }
         const cfg = getAutoRotateConfig();
@@ -1177,15 +1350,27 @@ function activate(context) {
             return;
         }
         const pollMs = cfg.pollSeconds * 1000;
-        autoRotatePollTimer = setInterval(async () => {
-            if (autoRotateInProgress) {
+        const myGen = autoRotatePollGen;
+        const scheduleNext = () => {
+            if (myGen !== autoRotatePollGen) {
                 return;
             }
-            if (pendingAutoRotate) {
-                await flushPendingAutoRotate();
+            const jitterFactor = 0.8 + Math.random() * 0.4;
+            const delayMs = Math.max(5000, Math.round(pollMs * jitterFactor));
+            autoRotatePollTimer = setTimeout(runPoll, delayMs);
+        };
+        const runPoll = async () => {
+            if (myGen !== autoRotatePollGen) {
                 return;
             }
             try {
+                if (autoRotateInProgress) {
+                    return;
+                }
+                if (pendingAutoRotate) {
+                    await flushPendingAutoRotate();
+                    return;
+                }
                 const idx = accountManager_1.AccountManager.loadIndex();
                 if (!idx.current_account_id) {
                     return;
@@ -1202,8 +1387,12 @@ function activate(context) {
             catch (pollErr) {
                 console.warn('[Relay][AutoRotate] Poll error:', pollErr);
             }
-        }, pollMs);
-        console.log(`[Relay][AutoRotate] Enabled (threshold=${cfg.threshold}%, group=${cfg.groupPref}, poll=${cfg.pollSeconds}s)`);
+            finally {
+                scheduleNext();
+            }
+        };
+        scheduleNext();
+        console.log(`[Relay][AutoRotate] Enabled (threshold=${cfg.threshold}%, group=${cfg.groupPref}, poll=${cfg.pollSeconds}s ±20% jitter, maxPerHour=${cfg.maxPerHour})`);
     }
     // Initialize periodic refresh and lightweight auto-rotate polling
     setupAutoRefresh();
@@ -1287,19 +1476,22 @@ function activate(context) {
         if (e.affectsConfiguration('antigravityRelay.autoRotateQuota')
             || e.affectsConfiguration('antigravityRelay.autoRotateThreshold')
             || e.affectsConfiguration('antigravityRelay.autoRotateGroup')
-            || e.affectsConfiguration('antigravityRelay.autoRotatePollSeconds')) {
+            || e.affectsConfiguration('antigravityRelay.autoRotatePollSeconds')
+            || e.affectsConfiguration('antigravityRelay.maxAutoRotatesPerHour')) {
             setupAutoRotatePoll();
             updateStatusBar();
+            dashboardProvider_1.DashboardProvider.refresh();
         }
     }));
     // Clear timers and watchers on deactivate
     context.subscriptions.push({
         dispose: () => {
+            autoRotatePollGen++;
             if (autoRefreshTimer) {
                 clearInterval(autoRefreshTimer);
             }
             if (autoRotatePollTimer) {
-                clearInterval(autoRotatePollTimer);
+                clearTimeout(autoRotatePollTimer);
                 autoRotatePollTimer = null;
             }
             pendingAutoRotate = null;
@@ -1331,18 +1523,22 @@ function activate(context) {
                 const existing = index.accounts.find(a => a.email === userInfo.email);
                 let accountId;
                 let account;
+                let isNewAccount = false;
+                let activatedAsCurrent = false;
                 if (existing) {
                     accountId = existing.id;
                     account = accountManager_1.AccountManager.loadAccount(accountId);
                 }
                 else {
+                    isNewAccount = true;
+                    activatedAsCurrent = !index.current_account_id;
                     accountId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2) + Date.now().toString(36);
                     account = {
                         id: accountId,
                         email: userInfo.email,
                         name: userInfo.name || '',
                         created_at: Date.now(),
-                        last_used: Date.now(),
+                        last_used: activatedAsCurrent ? Date.now() : 0,
                         disabled: false
                     };
                     index.accounts.push({
@@ -1365,8 +1561,20 @@ function activate(context) {
                     id_token: tokenInfo.id_token
                 };
                 account.name = userInfo.name || account.name;
-                account.last_used = Date.now();
+                if (!isNewAccount || activatedAsCurrent) {
+                    account.last_used = Date.now();
+                }
                 accountManager_1.AccountManager.saveAccount(account);
+                try {
+                    const q = await accountManager_1.AccountManager.fetchQuotaCached(account.token.access_token);
+                    if (q) {
+                        const normQ = q.is_error ? q : accountManager_1.AccountManager.normalizeQuotaData(q);
+                        accountManager_1.AccountManager.saveAccountQuota(accountId, normQ);
+                    }
+                }
+                catch (qErr) {
+                    console.warn('[Relay] Best-effort quota fetch on addAccount skipped:', qErr);
+                }
                 accountTreeProvider.refresh();
                 dashboardProvider_1.DashboardProvider.refresh(); // Refresh dashboard panel
                 vscode.window.showInformationMessage((0, i18n_1.t)('refreshSuccess', userInfo.email));
@@ -1602,6 +1810,10 @@ function activate(context) {
             const index = accountManager_1.AccountManager.loadIndex();
             const total = index.accounts.length;
             for (let i = 0; i < total; i++) {
+                if (i > 0) {
+                    const jitterMs = 250 + Math.floor(Math.random() * 301);
+                    await new Promise(resolve => setTimeout(resolve, jitterMs));
+                }
                 const accSum = index.accounts[i];
                 progress.report({ message: (0, i18n_1.t)('refreshingProgress', i + 1, total, accSum.email) });
                 try {
@@ -1672,11 +1884,15 @@ function activate(context) {
                 const existing = index.accounts.find(a => a.email === userInfo.email);
                 let accountId;
                 let account;
+                let isNewAccount = false;
+                let activatedAsCurrent = false;
                 if (existing) {
                     accountId = existing.id;
                     account = accountManager_1.AccountManager.loadAccount(accountId);
                 }
                 else {
+                    isNewAccount = true;
+                    activatedAsCurrent = !index.current_account_id;
                     accountId = crypto.randomUUID
                         ? crypto.randomUUID()
                         : Math.random().toString(36).substring(2) + Date.now().toString(36);
@@ -1685,7 +1901,7 @@ function activate(context) {
                         email: userInfo.email,
                         name: userInfo.name || '',
                         created_at: Date.now(),
-                        last_used: Date.now(),
+                        last_used: activatedAsCurrent ? Date.now() : 0,
                         disabled: false
                     };
                     index.accounts.push({
@@ -1708,8 +1924,20 @@ function activate(context) {
                     id_token: refreshed.idToken
                 };
                 account.name = userInfo.name || account.name;
-                account.last_used = Date.now();
+                if (!isNewAccount || activatedAsCurrent) {
+                    account.last_used = Date.now();
+                }
                 accountManager_1.AccountManager.saveAccount(account);
+                try {
+                    const q = await accountManager_1.AccountManager.fetchQuotaCached(account.token.access_token);
+                    if (q) {
+                        const normQ = q.is_error ? q : accountManager_1.AccountManager.normalizeQuotaData(q);
+                        accountManager_1.AccountManager.saveAccountQuota(accountId, normQ);
+                    }
+                }
+                catch (qErr) {
+                    console.warn('[Relay] Best-effort quota fetch on loginWithToken skipped:', qErr);
+                }
                 accountTreeProvider.refresh();
                 dashboardProvider_1.DashboardProvider.refresh();
                 vscode.window.showInformationMessage((0, i18n_1.t)('tokenLoginSuccess', userInfo.email));
@@ -1846,12 +2074,16 @@ function activate(context) {
                         const existing = index.accounts.find(a => a.email === userInfo.email);
                         let accountId;
                         let account;
+                        let isNewAccount = false;
+                        let activatedAsCurrent = false;
                         if (existing) {
                             accountId = existing.id;
                             account = accountManager_1.AccountManager.loadAccount(accountId);
                             updatedCount++;
                         }
                         else {
+                            isNewAccount = true;
+                            activatedAsCurrent = !index.current_account_id;
                             accountId = crypto.randomUUID
                                 ? crypto.randomUUID()
                                 : Math.random().toString(36).substring(2) + Date.now().toString(36);
@@ -1860,7 +2092,7 @@ function activate(context) {
                                 email: userInfo.email,
                                 name: userInfo.name || '',
                                 created_at: Date.now(),
-                                last_used: Date.now(),
+                                last_used: activatedAsCurrent ? Date.now() : 0,
                                 disabled: false
                             };
                             index.accounts.push({
@@ -1884,7 +2116,9 @@ function activate(context) {
                             id_token: refreshed.idToken || item.id_token
                         };
                         account.name = userInfo.name || account.name;
-                        account.last_used = Date.now();
+                        if (!isNewAccount || activatedAsCurrent) {
+                            account.last_used = Date.now();
+                        }
                         accountManager_1.AccountManager.saveAccount(account);
                     }
                     catch (e) {
@@ -2136,15 +2370,23 @@ function activate(context) {
         }
     });
     let getAutoRotateStatusCommand = vscode.commands.registerCommand('antigravityRelay.getAutoRotateStatus', () => {
+        const cfg = getAutoRotateConfig();
+        const recent = pruneAutoRotateTimestamps();
+        const hourlyRotationsCount = recent.length;
+        const hourlyCap = cfg.maxPerHour;
+        const hourlyCapReached = hourlyCap > 0 && hourlyRotationsCount >= hourlyCap;
         return {
-            ...getAutoRotateConfig(),
+            ...cfg,
             pending: Boolean(pendingAutoRotate),
             reasonLabel: pendingAutoRotate ? pendingAutoRotate.reasonLabel : null,
             fromAccountId: pendingAutoRotate ? pendingAutoRotate.fromAccountId : null,
             inProgress: autoRotateInProgress,
             lastRotatedAt: lastAutoRotateInfo.at,
             lastFromEmail: lastAutoRotateInfo.fromEmail,
-            lastToEmail: lastAutoRotateInfo.toEmail
+            lastToEmail: lastAutoRotateInfo.toEmail,
+            hourlyRotationsCount,
+            hourlyCap,
+            hourlyCapReached
         };
     });
     let importAccountsFromFolderCommand = vscode.commands.registerCommand('antigravityRelay.importAccountsFromFolder', async () => {
@@ -2226,12 +2468,13 @@ function activate(context) {
                 accountId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2) + Date.now().toString(36);
             }
             const now = Date.now();
+            const willActivate = !index.current_account_id && !firstImportedId;
             const sanitizedAccount = {
                 id: accountId,
                 email: emailTrimmed,
                 name: typeof parsed.name === 'string' ? parsed.name : '',
                 created_at: typeof parsed.created_at === 'number' && Number.isFinite(parsed.created_at) ? parsed.created_at : now,
-                last_used: typeof parsed.last_used === 'number' && Number.isFinite(parsed.last_used) ? parsed.last_used : now,
+                last_used: willActivate ? now : 0,
                 disabled: Boolean(parsed.disabled),
                 token: {
                     access_token: tok.access_token.trim(),

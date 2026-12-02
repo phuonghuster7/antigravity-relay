@@ -880,6 +880,197 @@ class AccountManager {
         return null;
     }
     /**
+     * Parse reset timestamp (ISO string or epoch ms) into positive ms, or null if invalid.
+     */
+    static parseResetTimeMs(rawTime) {
+        if (typeof rawTime === 'number') {
+            return Number.isFinite(rawTime) && rawTime > 0 ? rawTime : null;
+        }
+        if (typeof rawTime === 'string') {
+            const s = rawTime.trim();
+            if (!s) {
+                return null;
+            }
+            if (/^\d+$/.test(s)) {
+                const n = Number(s);
+                return Number.isFinite(n) && n > 0 ? n : null;
+            }
+            const ms = Date.parse(s);
+            return Number.isFinite(ms) && ms > 0 ? ms : null;
+        }
+        return null;
+    }
+    /**
+     * Build a normalized relay quota summary across claude, gemini, and all buckets.
+     */
+    static buildRelaySummary(quotaData) {
+        if (!quotaData || quotaData.is_error) {
+            return null;
+        }
+        if (quotaData.is_forbidden) {
+            return {
+                is_forbidden: true,
+                min_effective_pct: 0,
+                blocking_reset_at: 0,
+                earliest_reset_at: 0,
+                groups: {}
+            };
+        }
+        const q = this.normalizeQuotaData(quotaData);
+        const now = Date.now();
+        const futureResets = [];
+        const recordReset = (ms) => {
+            if (ms && ms > now) {
+                futureResets.push(ms);
+            }
+        };
+        const summarizeItems = (items) => {
+            if (!items || items.length === 0) {
+                return null;
+            }
+            let minEff = Infinity;
+            let blockingResetAtMs = 0;
+            let min5h = null;
+            let reset5hAtMs = null;
+            let minWeekly = null;
+            let resetWeeklyAtMs = null;
+            for (const item of items) {
+                if (item.has5h && typeof item.pct5h === 'number') {
+                    if (min5h === null || item.pct5h < min5h) {
+                        min5h = item.pct5h;
+                        reset5hAtMs = item.reset5hAtMs || null;
+                    }
+                    else if (item.pct5h === min5h && item.reset5hAtMs && (!reset5hAtMs || item.reset5hAtMs < reset5hAtMs)) {
+                        reset5hAtMs = item.reset5hAtMs;
+                    }
+                }
+                if (typeof item.pctWeekly === 'number') {
+                    if (minWeekly === null || item.pctWeekly < minWeekly) {
+                        minWeekly = item.pctWeekly;
+                        resetWeeklyAtMs = item.resetWeeklyAtMs || null;
+                    }
+                    else if (item.pctWeekly === minWeekly && item.resetWeeklyAtMs && (!resetWeeklyAtMs || item.resetWeeklyAtMs < resetWeeklyAtMs)) {
+                        resetWeeklyAtMs = item.resetWeeklyAtMs;
+                    }
+                }
+                if (item.effectivePct < minEff) {
+                    minEff = item.effectivePct;
+                    blockingResetAtMs = item.blockingResetAtMs || 0;
+                }
+                else if (item.effectivePct === minEff && item.blockingResetAtMs > 0 && (blockingResetAtMs === 0 || item.blockingResetAtMs < blockingResetAtMs)) {
+                    blockingResetAtMs = item.blockingResetAtMs;
+                }
+            }
+            return {
+                min_effective_pct: minEff === Infinity ? 0 : minEff,
+                pct5h: min5h,
+                reset5hAtMs,
+                pctWeekly: minWeekly,
+                resetWeeklyAtMs,
+                blockingResetAtMs
+            };
+        };
+        const claudeItems = [];
+        const geminiBaseGroupItems = [];
+        const geminiAllGroupItems = [];
+        const allItems = [];
+        const rawGroups = Array.isArray(q.quota_groups) ? q.quota_groups : [];
+        for (const qg of rawGroups) {
+            const dname = (qg.displayName || '').toLowerCase();
+            const buckets = Array.isArray(qg.buckets) ? qg.buckets : [];
+            const b5h = buckets.find(b => this.isValid5hBucket(b));
+            const bW = buckets.find(b => this.isWeeklyBucket(b));
+            const has5h = Boolean(b5h);
+            const pct5h = b5h && typeof b5h.percentage === 'number' ? b5h.percentage : null;
+            const reset5hAtMs = b5h ? this.parseResetTimeMs(b5h.resetTimeRaw || b5h.resetTime) : null;
+            const pctWeekly = bW && typeof bW.percentage === 'number' ? bW.percentage : null;
+            const resetWeeklyAtMs = bW ? this.parseResetTimeMs(bW.resetTimeRaw || bW.resetTime) : null;
+            recordReset(reset5hAtMs);
+            recordReset(resetWeeklyAtMs);
+            const effectivePct = has5h ? Math.min(pct5h ?? 100, pctWeekly ?? 100) : (pctWeekly ?? 0);
+            const blockingResetAtMs = (has5h && (pct5h ?? 100) <= (pctWeekly ?? 100))
+                ? (reset5hAtMs || resetWeeklyAtMs || 0)
+                : (resetWeeklyAtMs || reset5hAtMs || 0);
+            const item = { has5h, pct5h, reset5hAtMs, pctWeekly, resetWeeklyAtMs, effectivePct, blockingResetAtMs };
+            allItems.push(item);
+            if (dname.includes('claude') || dname.includes('gpt') || dname.includes('3p')) {
+                claudeItems.push(item);
+            }
+            else if (dname === 'gemini models' || dname === 'gemini') {
+                geminiBaseGroupItems.push(item);
+                geminiAllGroupItems.push(item);
+            }
+            else if (dname.includes('gemini')) {
+                geminiAllGroupItems.push(item);
+            }
+        }
+        const claudeModels = [];
+        const geminiModels = [];
+        const rawModels = Array.isArray(q.models) ? q.models : [];
+        for (const m of rawModels) {
+            const mHas5h = Boolean(m.has_5h);
+            const mPct5h = mHas5h && typeof m.percentage === 'number' ? m.percentage : null;
+            const mReset5hMs = mHas5h ? this.parseResetTimeMs(m.reset_time_raw || m.reset_time) : null;
+            const mHasWeekly = m.has_weekly !== false;
+            const mPctWeekly = mHasWeekly && typeof m.weekly_percentage === 'number'
+                ? m.weekly_percentage
+                : (!mHas5h && typeof m.percentage === 'number' ? m.percentage : null);
+            const mResetWeeklyMs = this.parseResetTimeMs(m.weekly_reset_time_raw || m.weekly_reset_time || (!mHas5h ? (m.reset_time_raw || m.reset_time) : ''));
+            recordReset(mReset5hMs);
+            recordReset(mResetWeeklyMs);
+            const effectivePct = mHas5h ? Math.min(mPct5h ?? 100, mPctWeekly ?? 100) : (mPctWeekly ?? 0);
+            const blockingResetAtMs = (mHas5h && (mPct5h ?? 100) <= (mPctWeekly ?? 100))
+                ? (mReset5hMs || mResetWeeklyMs || 0)
+                : (mResetWeeklyMs || mReset5hMs || 0);
+            const item = {
+                has5h: mHas5h,
+                pct5h: mPct5h,
+                reset5hAtMs: mReset5hMs,
+                pctWeekly: mPctWeekly,
+                resetWeeklyAtMs: mResetWeeklyMs,
+                effectivePct,
+                blockingResetAtMs
+            };
+            allItems.push(item);
+            const mname = `${m.name || ''} ${m.model_id || ''}`.toLowerCase();
+            if (mname.includes('claude') || mname.includes('gpt')) {
+                claudeModels.push(item);
+            }
+            else if (mname.includes('gemini')) {
+                geminiModels.push(item);
+            }
+        }
+        const geminiGroupSource = geminiBaseGroupItems.length > 0 ? geminiBaseGroupItems : geminiAllGroupItems;
+        const geminiItems = geminiBaseGroupItems.length > 0
+            ? geminiBaseGroupItems
+            : [...geminiGroupSource, ...geminiModels];
+        const claudeAllItems = [...claudeItems, ...claudeModels];
+        const allSummary = summarizeItems(allItems) || {
+            min_effective_pct: 0,
+            pct5h: null,
+            reset5hAtMs: null,
+            pctWeekly: null,
+            resetWeeklyAtMs: null,
+            blockingResetAtMs: 0
+        };
+        const groups = { all: allSummary };
+        const claudeSummary = summarizeItems(claudeAllItems);
+        if (claudeSummary) {
+            groups.claude = claudeSummary;
+        }
+        const geminiSummary = summarizeItems(geminiItems);
+        if (geminiSummary) {
+            groups.gemini = geminiSummary;
+        }
+        return {
+            is_forbidden: false,
+            min_effective_pct: allSummary.min_effective_pct,
+            blocking_reset_at: allSummary.blockingResetAtMs,
+            earliest_reset_at: futureResets.length > 0 ? Math.min(...futureResets) : 0,
+            groups
+        };
+    }
+    /**
      * Persist latest quota snapshot to the account file on disk.
      */
     static saveAccountQuota(accountId, quotaData) {
@@ -890,13 +1081,29 @@ class AccountManager {
             const account = this.loadAccount(accountId);
             account.cached_quota = {
                 data: quotaData,
-                fetched_at: Date.now()
+                fetched_at: Date.now(),
+                relay_summary: this.buildRelaySummary(quotaData)
             };
             this.saveAccount(account);
         }
         catch (e) {
             console.error(`[Relay] Failed to save cached quota for ${accountId}:`, e);
         }
+    }
+    /**
+     * Return cached relay summary, computing it on the fly for older cached account files.
+     */
+    static getAccountRelaySummary(account) {
+        if (!account || !account.cached_quota) {
+            return null;
+        }
+        if (account.cached_quota.relay_summary) {
+            return account.cached_quota.relay_summary;
+        }
+        if (account.cached_quota.data) {
+            return this.buildRelaySummary(account.cached_quota.data);
+        }
+        return null;
     }
     /** Clear quota cache for a specific accessToken, or clear all if omitted */
     static clearQuotaCache(accessToken) {

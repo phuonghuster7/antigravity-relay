@@ -2,7 +2,7 @@
 	"name": "antigravity-relay",
 	"displayName": "Antigravity Relay",
 	"description": "%extension.description%",
-	"version": "1.1.1",
+	"version": "1.1.2",
 	"publisher": "phuonghuster7",
 	"license": "MIT",
 	"icon": "resources/icon.png",
@@ -144,6 +144,13 @@
 					"minimum": 15,
 					"maximum": 300,
 					"description": "%config.autoRotatePollSeconds.description%"
+				},
+				"antigravityRelay.maxAutoRotatesPerHour": {
+					"type": "integer",
+					"default": 6,
+					"minimum": 0,
+					"maximum": 30,
+					"description": "%config.maxAutoRotatesPerHour.description%"
 				},
 				"antigravityRelay.targetClient": {
 					"type": "string",

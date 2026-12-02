@@ -67,7 +67,7 @@ antigravity-ide --install-extension phuonghuster7.antigravity-relay
 Download the latest `.vsix` package from **[GitHub Releases](https://github.com/phuonghuster7/antigravity-relay/releases)** and install:
 
 ```powershell
-antigravity-ide --install-extension antigravity-relay-1.1.1.vsix
+antigravity-ide --install-extension antigravity-relay-1.1.2.vsix
 ```
 
 ### 3. Build from Source
@@ -116,6 +116,7 @@ Core settings can be edited directly in the **Dashboard → Auto-Rotate Relay** 
 | `antigravityRelay.autoRotateThreshold` | Percentage threshold (`0`–`50%`) that triggers auto-rotation. | `5` |
 | `antigravityRelay.autoRotateGroup` | Monitored model group (`auto`, `claude`, `gemini`). | `"auto"` |
 | `antigravityRelay.autoRotatePollSeconds` | Lightweight active-account poll interval in seconds (`15`–`300`). | `45` |
+| `antigravityRelay.maxAutoRotatesPerHour` | Maximum automatic account rotations allowed per hour (`0` for unlimited). | `6` |
 | `antigravityRelay.switchMode` | Switching strategy: `hot`, `safe`, or `advanced`. | `"hot"` |
 
 <details>
@@ -165,6 +166,7 @@ Core settings can be edited directly in the **Dashboard → Auto-Rotate Relay** 
 
 ## Changelog
 
+- **v1.1.2**: Added reset-aware cache sorting (tracking 5h & weekly resets, skipping accounts still waiting for reset, and moving exhausted accounts to the end of the queue), early-stop single-probe candidate validation, randomized poll jitter (±20%), hourly rotation cap (`antigravityRelay.maxAutoRotatesPerHour`), and staggered sequential `refreshAllAccounts`.
 - **v1.1.1**: Published to Open VSX (`phuonghuster7.antigravity-relay`), added active `agentModelSorts` filtering and thinking-level variant compaction (`-low`/`-medium`/`-high`/`-xhigh`) across fetcher and Dashboard views.
 - **v1.1.0**: Added in-Dashboard **Auto-Rotate Relay** controls, live `Waiting for task` status + last rotation history, and **Import Folder...** backup account merger.
 - **v1.0.0**: Standalone release with zero-downtime `hot` switch, task-aware auto-rotation, dual-window quota bars, and local token analytics.

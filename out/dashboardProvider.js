@@ -80,7 +80,8 @@ class DashboardProvider {
                 e.affectsConfiguration('antigravityRelay.autoRotateQuota') ||
                 e.affectsConfiguration('antigravityRelay.autoRotateThreshold') ||
                 e.affectsConfiguration('antigravityRelay.autoRotateGroup') ||
-                e.affectsConfiguration('antigravityRelay.autoRotatePollSeconds')) {
+                e.affectsConfiguration('antigravityRelay.autoRotatePollSeconds') ||
+                e.affectsConfiguration('antigravityRelay.maxAutoRotatesPerHour')) {
                 this._update();
             }
         }, null, this._disposables);
@@ -204,10 +205,13 @@ class DashboardProvider {
                         const group = ['auto', 'claude', 'gemini'].includes(message.autoRotateGroup) ? message.autoRotateGroup : 'auto';
                         const rawPoll = Number(message.autoRotatePollSeconds);
                         const pollSeconds = Math.max(15, Math.min(300, Number.isFinite(rawPoll) ? Math.round(rawPoll) : 45));
+                        const rawMaxPerHour = Number(message.maxAutoRotatesPerHour);
+                        const maxPerHour = Math.max(0, Math.min(30, Number.isFinite(rawMaxPerHour) ? Math.round(rawMaxPerHour) : 6));
                         await relayCfg.update('autoRotateQuota', enabled, vscode.ConfigurationTarget.Global);
                         await relayCfg.update('autoRotateThreshold', threshold, vscode.ConfigurationTarget.Global);
                         await relayCfg.update('autoRotateGroup', group, vscode.ConfigurationTarget.Global);
                         await relayCfg.update('autoRotatePollSeconds', pollSeconds, vscode.ConfigurationTarget.Global);
+                        await relayCfg.update('maxAutoRotatesPerHour', maxPerHour, vscode.ConfigurationTarget.Global);
                         vscode.window.showInformationMessage((0, i18n_1.t)('autoRotateUiSaved'));
                         await this._update();
                         return;
@@ -283,21 +287,28 @@ class DashboardProvider {
         let threshold = 5;
         let group = 'auto';
         let pollSeconds = 45;
+        let maxPerHour = 6;
         try {
             const cfg = vscode.workspace.getConfiguration('antigravityRelay');
             enabled = cfg.get('autoRotateQuota', true);
             threshold = cfg.get('autoRotateThreshold', 5);
             group = cfg.get('autoRotateGroup', 'auto');
             pollSeconds = cfg.get('autoRotatePollSeconds', 45);
+            maxPerHour = cfg.get('maxAutoRotatesPerHour', 6);
         }
         catch (_) {
             // Fallback to safe defaults when configuration API is unavailable
         }
+        const safeMaxPerHour = Number.isFinite(Number(maxPerHour)) ? Math.max(0, Math.min(30, Number(maxPerHour))) : 6;
         return {
             enabled: Boolean(enabled),
             threshold: Number.isFinite(Number(threshold)) ? Number(threshold) : 5,
             group: ['auto', 'claude', 'gemini'].includes(group) ? group : 'auto',
             pollSeconds: Number.isFinite(Number(pollSeconds)) ? Number(pollSeconds) : 45,
+            maxPerHour: safeMaxPerHour,
+            hourlyRotationsCount: 0,
+            hourlyCap: safeMaxPerHour,
+            hourlyCapReached: false,
             pending: false,
             reasonLabel: null,
             fromAccountId: null,
@@ -394,11 +405,19 @@ class DashboardProvider {
             ? { ...this._getDefaultAutoRotateStatus(), ...autoRotateStatus }
             : this._getDefaultAutoRotateStatus();
         const autoRotateJson = JSON.stringify(arStatus).replace(/</g, '\\u003c');
+        const arHourlyCap = Number.isFinite(Number(arStatus.hourlyCap))
+            ? Number(arStatus.hourlyCap)
+            : (Number.isFinite(Number(arStatus.maxPerHour)) ? Number(arStatus.maxPerHour) : 6);
+        const arHourlyCount = Number.isFinite(Number(arStatus.hourlyRotationsCount)) ? Number(arStatus.hourlyRotationsCount) : 0;
         let arPillClass = 'disabled';
         let arPillText = 'Disabled';
         if (arStatus.inProgress) {
             arPillClass = 'switching';
             arPillText = 'Switching...';
+        }
+        else if (arStatus.hourlyCapReached) {
+            arPillClass = 'waiting';
+            arPillText = `⏸️ Hourly limit (${arHourlyCount}/${arHourlyCap}/hr)`;
         }
         else if (arStatus.pending) {
             arPillClass = 'waiting';
@@ -407,7 +426,7 @@ class DashboardProvider {
         }
         else if (arStatus.enabled) {
             arPillClass = 'active';
-            arPillText = 'Active';
+            arPillText = arHourlyCap > 0 ? `Active · ${arHourlyCount}/${arHourlyCap}/hr` : 'Active';
         }
         const arLastSwitchHtml = arStatus.lastRotatedAt > 0
             ? `Last switch: ${this._escapeHtml(arStatus.lastFromEmail || '?')} → ${this._escapeHtml(arStatus.lastToEmail || '?')} (${new Date(arStatus.lastRotatedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })})`
@@ -1818,6 +1837,10 @@ class DashboardProvider {
                             <input type="number" id="autoRotatePollSecondsInput" class="relay-num-input" min="15" max="300" value="${arStatus.pollSeconds}">
                             <span>s</span>
                         </label>
+                        <label class="relay-control">
+                            <span>Max/hr (0=∞)</span>
+                            <input type="number" id="maxAutoRotatesPerHourInput" class="relay-num-input" min="0" max="30" value="${arHourlyCap}">
+                        </label>
                         <button class="blue" style="padding: 4px 10px; font-size: 11px;" onclick="saveAutoRotateConfig()">Save</button>
                     </div>
                 </div>
@@ -2209,26 +2232,35 @@ class DashboardProvider {
                         const thresholdEl = document.getElementById('autoRotateThresholdInput');
                         const groupEl = document.getElementById('autoRotateGroupSelect');
                         const pollEl = document.getElementById('autoRotatePollSecondsInput');
+                        const maxHrEl = document.getElementById('maxAutoRotatesPerHourInput');
                         const rawThreshold = thresholdEl ? Number(thresholdEl.value) : 5;
                         const threshold = Math.max(0, Math.min(50, Number.isFinite(rawThreshold) ? Math.round(rawThreshold) : 5));
                         const rawPoll = pollEl ? Number(pollEl.value) : 45;
                         const pollSeconds = Math.max(15, Math.min(300, Number.isFinite(rawPoll) ? Math.round(rawPoll) : 45));
+                        const rawMaxHr = maxHrEl && maxHrEl.value !== '' ? Number(maxHrEl.value) : 6;
+                        const maxPerHour = Math.max(0, Math.min(30, Number.isFinite(rawMaxHr) ? Math.round(rawMaxHr) : 6));
                         const group = groupEl ? groupEl.value : 'auto';
                         const enabled = quotaEl ? Boolean(quotaEl.checked) : true;
                         if (thresholdEl) thresholdEl.value = String(threshold);
                         if (pollEl) pollEl.value = String(pollSeconds);
+                        if (maxHrEl) maxHrEl.value = String(maxPerHour);
                         vscode.postMessage({
                             command: 'saveAutoRotateConfig',
                             autoRotateQuota: enabled,
                             autoRotateThreshold: threshold,
                             autoRotateGroup: group,
-                            autoRotatePollSeconds: pollSeconds
+                            autoRotatePollSeconds: pollSeconds,
+                            maxAutoRotatesPerHour: maxPerHour
                         });
                     }
 
                     function renderAutoRotateStatus(status) {
                         if (!status || typeof status !== 'object') return;
                         autoRotateStatus = status;
+                        const hourlyCap = Number.isFinite(Number(status.hourlyCap))
+                            ? Number(status.hourlyCap)
+                            : (Number.isFinite(Number(status.maxPerHour)) ? Number(status.maxPerHour) : 6);
+                        const hourlyCount = Number.isFinite(Number(status.hourlyRotationsCount)) ? Number(status.hourlyRotationsCount) : 0;
                         const pill = document.getElementById('autoRotateStatusPill');
                         if (pill) {
                             let cls = 'disabled';
@@ -2236,12 +2268,15 @@ class DashboardProvider {
                             if (status.inProgress) {
                                 cls = 'switching';
                                 txt = 'Switching...';
+                            } else if (status.hourlyCapReached) {
+                                cls = 'waiting';
+                                txt = '⏸️ Hourly limit (' + hourlyCount + '/' + hourlyCap + '/hr)';
                             } else if (status.pending) {
                                 cls = 'waiting';
                                 txt = '⏳ Waiting for task (' + (status.reasonLabel || 'active task') + ')';
                             } else if (status.enabled) {
                                 cls = 'active';
-                                txt = 'Active';
+                                txt = hourlyCap > 0 ? ('Active · ' + hourlyCount + '/' + hourlyCap + '/hr') : 'Active';
                             }
                             pill.className = 'relay-pill ' + cls;
                             pill.textContent = txt;
@@ -2263,6 +2298,8 @@ class DashboardProvider {
                         if (groupEl && status.group) groupEl.value = status.group;
                         const pollEl = document.getElementById('autoRotatePollSecondsInput');
                         if (pollEl && status.pollSeconds !== undefined) pollEl.value = String(status.pollSeconds);
+                        const maxHrEl = document.getElementById('maxAutoRotatesPerHourInput');
+                        if (maxHrEl) maxHrEl.value = String(hourlyCap);
                     }
 
                     // Listen for messages from extension

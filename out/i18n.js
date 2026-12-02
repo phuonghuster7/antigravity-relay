@@ -33,6 +33,7 @@ const en = {
     autoRotateSwitched: '⚡ Auto-switched account: {0} → {1} ({2}% quota left | previous: {3})',
     autoRotateWaitingTask: '⏳ Quota low ({0}); waiting for running task to finish before auto-switching...',
     autoRotateNoCandidate: '⚠️ Current account quota reached {0} and no backup account has available quota above {1}%.',
+    autoRotateCapReached: '⏸️ Auto-rotate paused: hourly safety limit ({0}/{1}) reached.',
     switchConfirmSafe: '【Safe Mode】Only updates the current account in the plugin. IDE will not be restarted.\n\nPlease restart Antigravity IDE manually for the changes to take effect.',
     switchConfirmAdvanced: '⚠️ This action will:\n• Close all Antigravity IDE processes\n• Update credentials in IDE database\n• Automatically restart IDE in ~10 seconds\n\nPlease wait a few seconds after restart for the new account to appear.',
     confirm: 'Confirm',

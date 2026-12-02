@@ -17,6 +17,7 @@
 	"config.autoRotateThreshold.description": "Quota percentage threshold (0-50%) that triggers automatic account rotation (default 5%; triggers on 0% as well).",
 	"config.autoRotateGroup.description": "Model group to monitor for automatic quota rotation: 'auto' (any enabled group), 'claude', or 'gemini'.",
 	"config.autoRotatePollSeconds.description": "Interval in seconds to check only the active account's quota for automatic rotation (15-300s, default 45s).",
+	"config.maxAutoRotatesPerHour.description": "Maximum automatic account rotations allowed per hour (0 for unlimited).",
 	"config.targetClient.description": "Target Clients: Specifies which client database(s) will be updated when switching accounts.",
 	"config.targetClient.all.description": "Global Smart Sync (Recommended): Simultaneously updates detected Antigravity Desktop/Tool and IDE databases, seamlessly supporting 2.6+ and older versions",
 	"config.targetClient.ide.description": "Antigravity IDE only: Only updates the standalone Antigravity IDE database, compatible with <= 2.5.5",

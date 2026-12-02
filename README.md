@@ -18,6 +18,10 @@ Antigravity Relay is a VS Code / Antigravity extension that manages multiple Goo
 - **OAuth & Refresh Token Sync**: Supports browser OAuth authorization, direct refresh-token login, single-token export, JSON batch export/import, and folder-based backup import (`antigravityRelay.importAccountsFromFolder`) for cross-device or local pool migration.
 - **Cross-Platform Diagnostics**: Full Windows, macOS, and Linux support with environment diagnostics and switching logs (`%TEMP%/agy_relay_switch_*.log`).
 
+## What's New in v1.1.1
+
+- **Active Model Compaction**: Filters quota snapshots to active `agentModelSorts` models and deduplicates thinking-level variants (`-low`, `-medium`, `-high`, `-xhigh`, `-tiered-*`, `-sonar`) across both newly fetched snapshots and cached Dashboard cards/rows.
+
 ## What's New in v1.1.0
 
 - **Dashboard Auto-Rotate Controls**: Configure `autoRotateQuota`, `autoRotateThreshold`, `autoRotateGroup`, and `autoRotatePollSeconds` directly inside the Dashboard **Auto-Rotate Relay** panel with instant global config persistence.
@@ -76,7 +80,7 @@ git clone https://github.com/phuonghuster7/antigravity-relay.git
 cd antigravity-relay
 npm install --omit=dev
 npx @vscode/vsce package
-code --install-extension antigravity-relay-1.1.0.vsix
+code --install-extension antigravity-relay-1.1.1.vsix
 ```
 
 For bug reports and feature requests, open an issue at [https://github.com/phuonghuster7/antigravity-relay/issues](https://github.com/phuonghuster7/antigravity-relay/issues).

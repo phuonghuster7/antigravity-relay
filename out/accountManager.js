@@ -400,11 +400,13 @@ class AccountManager {
         }
         for (const model of models) {
             const nameLower = (model.name || '').toLowerCase();
-            const isClaudeOrGpt = nameLower.includes('claude') || nameLower.includes('gpt');
+            const idLower = (model.model_id || '').toLowerCase();
+            const combinedLower = `${nameLower} ${idLower}`;
+            const isClaudeOrGpt = combinedLower.includes('claude') || combinedLower.includes('gpt');
             let matchedGroup = null;
             // 1. Match special standalone groups first (e.g., argon, carbon)
             for (const sp of specialGroups) {
-                if (sp.tokens.some(t => nameLower.includes(t))) {
+                if (sp.tokens.some(t => combinedLower.includes(t))) {
                     matchedGroup = sp.group;
                     break;
                 }
@@ -414,7 +416,7 @@ class AccountManager {
                 if (isClaudeOrGpt) {
                     matchedGroup = claudeGroup;
                 }
-                else if (nameLower.startsWith('gemini')) {
+                else if (nameLower.startsWith('gemini') || idLower.startsWith('gemini')) {
                     matchedGroup = geminiBaseGroup;
                 }
             }
@@ -581,9 +583,72 @@ class AccountManager {
             return lastError || { is_error: true, error_message: 'All endpoints exhausted', models: [], tier };
         }
         const modelsData = finalResponse.data.models || {};
+        const agentModelSorts = Array.isArray(finalResponse.data.agentModelSorts) ? finalResponse.data.agentModelSorts : [];
+        const activeModelIds = new Set();
+        for (const sort of agentModelSorts) {
+            if (sort && Array.isArray(sort.groups)) {
+                for (const grp of sort.groups) {
+                    if (grp && Array.isArray(grp.modelIds)) {
+                        for (const id of grp.modelIds) {
+                            if (typeof id === 'string' && id.trim()) {
+                                activeModelIds.add(id.trim());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const rawGroupedModels = finalResponse.data.groupedModels;
+        const groupedModels = (rawGroupedModels && typeof rawGroupedModels === 'object' && !Array.isArray(rawGroupedModels))
+            ? rawGroupedModels
+            : {};
+        const groupedEntries = Object.entries(groupedModels).sort((a, b) => b[0].length - a[0].length);
+        const defaultThinkingSuffixRe = /^(low|medium|high|xhigh|minimal|none|thinking|thinking-(low|medium|high|xhigh)|tiered-(low|medium|high|xhigh)|sonar)$/;
+        const matchesGroupedVariant = (modelName, baseId, gMeta) => {
+            if (modelName === baseId) {
+                return true;
+            }
+            if (!modelName.startsWith(baseId + '-')) {
+                return false;
+            }
+            const suffix = modelName.slice(baseId.length + 1).toLowerCase();
+            if (defaultThinkingSuffixRe.test(suffix)) {
+                return true;
+            }
+            const levels = gMeta && Array.isArray(gMeta.supportedThinkingLevels) ? gMeta.supportedThinkingLevels : [];
+            for (const lvl of levels) {
+                const rawLvl = typeof lvl === 'string'
+                    ? lvl
+                    : (lvl && (lvl.suffix || lvl.id || lvl.name || lvl.level || '')) || '';
+                const normLvl = String(rawLvl).toLowerCase().replace(/^thinking_level_/, '').replace(/_/g, '-').trim();
+                if (normLvl && (suffix === normLvl || suffix === `thinking-${normLvl}`)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const formatLocalReset = (rawResetTime) => {
+            if (!rawResetTime) {
+                return '';
+            }
+            try {
+                const resetDate = new Date(rawResetTime);
+                return resetDate.toLocaleString('en-US', {
+                    month: '2-digit',
+                    day: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    hour12: false
+                });
+            }
+            catch (e) {
+                return rawResetTime; // Fallback to raw string on parse/format failure
+            }
+        };
+        const collapsedMap = new Map();
         const models = [];
         for (const [name, info] of Object.entries(modelsData)) {
-            const modelInfo = info;
+            const modelInfo = info || {};
             // Filter out disabled or unavailable placeholder models (e.g., gemini-4-carbon-disabled, tagTitle: Unavailable)
             if (modelInfo.disabled || name.toLowerCase().endsWith('-disabled') || modelInfo.tagTitle === 'Unavailable') {
                 continue;
@@ -593,29 +658,50 @@ class AccountManager {
             if (!quotaInfo.resetTime) {
                 continue;
             }
-            // Format UTC resetTime into local display time
-            let localResetTime = '';
-            if (quotaInfo.resetTime) {
-                try {
-                    const resetDate = new Date(quotaInfo.resetTime);
-                    localResetTime = resetDate.toLocaleString('en-US', {
-                        month: '2-digit',
-                        day: '2-digit',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        hour12: false
-                    });
-                }
-                catch (e) {
-                    localResetTime = quotaInfo.resetTime; // Fallback to raw string on parse/format failure
+            // When agentModelSorts provides active model IDs, filter out stale/inactive aliases
+            if (activeModelIds.size > 0 && !activeModelIds.has(name)) {
+                continue;
+            }
+            const percentage = Math.round((quotaInfo.remainingFraction || 0) * 100);
+            const resetTimeRaw = quotaInfo.resetTime || "";
+            const localResetTime = formatLocalReset(resetTimeRaw);
+            let matchedBase = null;
+            for (const [baseId, gMeta] of groupedEntries) {
+                if (matchesGroupedVariant(name, baseId, gMeta)) {
+                    matchedBase = [baseId, gMeta];
+                    break;
                 }
             }
-            models.push({
-                name,
-                percentage: Math.round((quotaInfo.remainingFraction || 0) * 100),
-                reset_time: localResetTime,
-                reset_time_raw: quotaInfo.resetTime || "" // Preserve raw UTC timestamp for tooltip calculations
-            });
+            if (matchedBase) {
+                const [baseId, gMeta] = matchedBase;
+                const displayName = (gMeta && gMeta.displayName) || baseId;
+                const existing = collapsedMap.get(baseId);
+                if (!existing) {
+                    const entry = {
+                        name: displayName,
+                        model_id: baseId,
+                        percentage,
+                        reset_time: localResetTime,
+                        reset_time_raw: resetTimeRaw
+                    };
+                    collapsedMap.set(baseId, entry);
+                    models.push(entry);
+                }
+                else if (percentage < existing.percentage) {
+                    existing.percentage = percentage;
+                    existing.reset_time = localResetTime;
+                    existing.reset_time_raw = resetTimeRaw;
+                }
+            }
+            else {
+                models.push({
+                    name: modelInfo.displayName || name,
+                    model_id: name,
+                    percentage,
+                    reset_time: localResetTime,
+                    reset_time_raw: resetTimeRaw
+                });
+            }
         }
         models.sort((a, b) => a.name.localeCompare(b.name));
         // Best-effort: fetch grouped quota summary (5h + weekly)

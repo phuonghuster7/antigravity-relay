@@ -2305,9 +2305,134 @@ class DashboardProvider {
                         updateViewUI();
                     }
 
+                    function formatCompactModelName(baseId) {
+                        if (!baseId) return '';
+                        if (/\\s/.test(baseId) && /[A-Z]/.test(baseId)) return baseId;
+                        const rawTokens = String(baseId).split('-').filter(Boolean);
+                        const merged = [];
+                        for (let i = 0; i < rawTokens.length; i++) {
+                            const cur = rawTokens[i];
+                            const prev = merged[merged.length - 1];
+                            if (prev && /^\\d+$/.test(prev) && /^\\d+$/.test(cur)) {
+                                merged[merged.length - 1] = prev + '.' + cur;
+                            } else {
+                                merged.push(cur);
+                            }
+                        }
+                        const acronymMap = { gpt: 'GPT', oss: 'OSS', '3p': '3P' };
+                        return merged.map(tok => {
+                            const low = tok.toLowerCase();
+                            if (acronymMap[low]) return acronymMap[low];
+                            if (/^\\d+(?:\\.\\d+)*[a-z]?$/i.test(tok)) return tok.toUpperCase() === tok ? tok : tok.toLowerCase();
+                            return tok.charAt(0).toUpperCase() + tok.slice(1);
+                        }).join(' ');
+                    }
+
+                    function compactModelsForDisplay(models) {
+                        if (!Array.isArray(models) || models.length === 0) return [];
+                        const suffixRe = /(?:-(?:tiered-(?:high|xhigh)|tiered|sonar|xhigh|high|medium|low))+$/i;
+                        const groupsMap = new Map();
+
+                        models.forEach(m => {
+                            if (!m) return;
+                            const rawId = String(m.model_id || m.name || '').trim();
+                            if (!rawId) return;
+                            const stripped = rawId.replace(suffixRe, '');
+                            const baseId = stripped || rawId;
+                            const key = baseId.toLowerCase();
+                            const hadSuffix = stripped.toLowerCase() !== rawId.toLowerCase();
+
+                            if (!groupsMap.has(key)) {
+                                groupsMap.set(key, {
+                                    baseId,
+                                    hadSuffix,
+                                    count: 1,
+                                    item: { ...m }
+                                });
+                                return;
+                            }
+
+                            const entry = groupsMap.get(key);
+                            entry.count += 1;
+                            entry.hadSuffix = entry.hadSuffix || hadSuffix;
+                            const cur = entry.item;
+
+                            const mPct = Number.isFinite(Number(m.percentage)) ? Number(m.percentage) : 100;
+                            const curPct = Number.isFinite(Number(cur.percentage)) ? Number(cur.percentage) : 100;
+                            if (mPct < curPct) {
+                                cur.percentage = m.percentage;
+                                if (m.reset_time) cur.reset_time = m.reset_time;
+                                if (m.reset_time_raw) cur.reset_time_raw = m.reset_time_raw;
+                            } else {
+                                if (!cur.reset_time && m.reset_time) cur.reset_time = m.reset_time;
+                                if (!cur.reset_time_raw && m.reset_time_raw) cur.reset_time_raw = m.reset_time_raw;
+                            }
+
+                            const mWk = m.weekly_percentage !== undefined ? Number(m.weekly_percentage) : mPct;
+                            const curWk = cur.weekly_percentage !== undefined ? Number(cur.weekly_percentage) : curPct;
+                            if (mWk < curWk) {
+                                cur.weekly_percentage = m.weekly_percentage !== undefined ? m.weekly_percentage : m.percentage;
+                                if (m.weekly_reset_time) cur.weekly_reset_time = m.weekly_reset_time;
+                                if (m.weekly_reset_time_raw) cur.weekly_reset_time_raw = m.weekly_reset_time_raw;
+                            } else {
+                                if (cur.weekly_percentage === undefined && m.weekly_percentage !== undefined) {
+                                    cur.weekly_percentage = m.weekly_percentage;
+                                }
+                                if (!cur.weekly_reset_time && m.weekly_reset_time) cur.weekly_reset_time = m.weekly_reset_time;
+                                if (!cur.weekly_reset_time_raw && m.weekly_reset_time_raw) cur.weekly_reset_time_raw = m.weekly_reset_time_raw;
+                            }
+
+                            cur.has_5h = Boolean(cur.has_5h || m.has_5h);
+                            cur.has_weekly = Boolean(cur.has_weekly || m.has_weekly);
+                        });
+
+                        let compacted = Array.from(groupsMap.values()).map(entry => {
+                            const out = { ...entry.item };
+                            const rawName = String(out.name || '').trim();
+                            const isCleanDisplayName = /\\s/.test(rawName) && !suffixRe.test(rawName);
+                            if (isCleanDisplayName) {
+                                out.name = rawName;
+                            } else if (entry.count > 1 || entry.hadSuffix) {
+                                out.name = formatCompactModelName(entry.baseId);
+                                if (!out.model_id) out.model_id = entry.baseId;
+                            }
+                            return out;
+                        });
+
+                        const hasGemini4 = compacted.some(m => {
+                            const id = String(m.model_id || m.name || '').toLowerCase();
+                            return id.includes('gemini-4') || id.includes('gemini 4');
+                        });
+                        const hasClaude = compacted.some(m => {
+                            const id = String(m.model_id || m.name || '').toLowerCase();
+                            return id.includes('claude');
+                        });
+
+                        if (hasGemini4 && hasClaude) {
+                            const gemini4Buckets = new Set(
+                                compacted
+                                    .filter(m => {
+                                        const id = String(m.model_id || m.name || '').toLowerCase();
+                                        return id.includes('gemini-4') || id.includes('gemini 4');
+                                    })
+                                    .map(m => String(m.percentage) + '|' + String(m.weekly_percentage !== undefined ? m.weekly_percentage : m.percentage) + '|' + String(m.reset_time_raw || m.reset_time || ''))
+                            );
+                            compacted = compacted.filter(m => {
+                                const id = String(m.model_id || m.name || '').toLowerCase();
+                                const isLegacyGemini = /^(?:gemini[- ]2\\.5|gemini[- ]3\\.5[- ]flash[- ]lite|gemini[- ]3\\.1[- ]flash[- ]lite|gemini[- ]3[- ]flash|gemini[- ]3\\.8[- ]flash)/i.test(id);
+                                if (!isLegacyGemini) return true;
+                                const bucket = String(m.percentage) + '|' + String(m.weekly_percentage !== undefined ? m.weekly_percentage : m.percentage) + '|' + String(m.reset_time_raw || m.reset_time || '');
+                                return !gemini4Buckets.has(bucket);
+                            });
+                        }
+
+                        return compacted;
+                    }
+
                     function renderModelsGrid(models) {
-                        if (!models || models.length === 0) return '';
-                        return '<div class="quota-grid">' + models.map(m => {
+                        const displayModels = compactModelsForDisplay(models);
+                        if (!displayModels || displayModels.length === 0) return '';
+                        return '<div class="quota-grid">' + displayModels.map(m => {
                             // Weekly quota (supported by all accounts and models)
                             let weeklyPct = m.weekly_percentage !== undefined ? m.weekly_percentage : m.percentage;
                             let colorWeekly = '#4ade80';
@@ -2348,7 +2473,7 @@ class DashboardProvider {
 
                             return '<div class="quota-card">' +
                                 '<div class="quota-header">' +
-                                    '<span class="model-id" title="' + m.name + '">' + m.name + '</span>' +
+                                    '<span class="model-id" title="' + escapeHtml(m.name) + '">' + escapeHtml(m.name) + '</span>' +
                                 '</div>' +
                                 row5hHtml +
                                 '<div class="quota-row"' + weeklyRowStyle + '>' +
@@ -3099,7 +3224,8 @@ class DashboardProvider {
                                 const itemsToRender = [];
 
                                 if (acc.quota && acc.quota.models && acc.quota.models.length > 0) {
-                                    const sortedModels = [...acc.quota.models].sort((a, b) => 
+                                    const displayModels = compactModelsForDisplay(acc.quota.models);
+                                    const sortedModels = [...displayModels].sort((a, b) => 
                                         a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
                                     );
                                     sortedModels.forEach(m => itemsToRender.push({ model: m }));
@@ -3126,7 +3252,7 @@ class DashboardProvider {
                                     return h + 'h' + String(m).padStart(2, '0') + 'm (' + tStr + ')';
                                 }
 
-                                const hasAny5h = (acc.quota.models || []).some(m => m.has_5h);
+                                const hasAny5h = itemsToRender.some(it => it.model && it.model.has_5h);
 
                                 if (itemsToRender.length > 0) {
                                     itemsToRender.forEach(it => {
@@ -3139,7 +3265,7 @@ class DashboardProvider {
                                         const wStr = (wPct.toFixed(0) + '%').padStart(4, ' ');
                                         const rwStr = formatCountdown(m.weekly_reset_time_raw || m.weekly_reset_time || (!m.has_5h ? m.reset_time_raw : ''));
                                         const weeklyCell = '<span>📅 ' + makeAsciiBar(wPct) + ' ' + wStr + ' → ' + rwStr + '</span>';
-                                        const nameCell = '<span>' + icon + ' ' + m.name + '</span>';
+                                        const nameCell = '<span>' + icon + ' ' + escapeHtml(m.name) + '</span>';
 
                                         if (hasAny5h) {
                                             // When account has 5H quota, align 3 columns (leave empty cell for models without 5H)
@@ -3352,7 +3478,7 @@ function render() {
                                     </div>\`;
                             } else if (acc.quota && !acc.quota.is_forbidden) {
                                 if (acc.quota.models && acc.quota.models.length > 0) {
-                                    quotaHtml = renderModelsGrid(acc.quota.models);
+                                    quotaHtml = renderModelsGrid(compactModelsForDisplay(acc.quota.models));
                                 } else {
                                     quotaHtml = \`
                                         <div style="text-align:center; padding: 24px 20px; background: rgba(14, 165, 233, 0.05); border-radius: 12px; border: 1px dashed rgba(14, 165, 233, 0.4); color: var(--text-secondary); margin-top:20px;">

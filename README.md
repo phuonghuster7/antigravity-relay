@@ -1,38 +1,142 @@
-# Antigravity Relay
+<div align="center">
+  <img src="resources/logo.png" alt="Antigravity Relay Logo" width="112" height="112" />
+  <h1>Antigravity Relay</h1>
+  <p><strong>Zero-downtime multi-account hot switching, dual-window quota monitoring, and task-aware auto-rotation for Antigravity IDE.</strong></p>
 
-<p align="center">
-  <img src="resources/logo.png" alt="Antigravity Relay Logo" width="128" height="128" />
-</p>
+  <p>
+    <a href="https://open-vsx.org/extension/phuonghuster7/antigravity-relay">
+      <img src="https://img.shields.io/open-vsx/v/phuonghuster7/antigravity-relay?style=flat-square&label=Open%20VSX&color=3b82f6" alt="Open VSX Version" />
+    </a>
+    <a href="https://open-vsx.org/extension/phuonghuster7/antigravity-relay">
+      <img src="https://img.shields.io/open-vsx/dt/phuonghuster7/antigravity-relay?style=flat-square&label=Downloads&color=10b981" alt="Open VSX Downloads" />
+    </a>
+    <a href="https://github.com/phuonghuster7/antigravity-relay/releases">
+      <img src="https://img.shields.io/github/v/release/phuonghuster7/antigravity-relay?style=flat-square&label=Release&color=8b5cf6" alt="GitHub Release" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
+    </a>
+  </p>
 
-> Multi-account switching, dual-period quota monitoring, and automatic quota rotation for Antigravity IDE.
+  <p>
+    <a href="https://open-vsx.org/extension/phuonghuster7/antigravity-relay">Open VSX Registry</a> ·
+    <a href="https://github.com/phuonghuster7/antigravity-relay/releases">Download VSIX</a> ·
+    <a href="#how-it-works">How It Works</a> ·
+    <a href="#configuration">Configuration</a> ·
+    <a href="https://github.com/phuonghuster7/antigravity-relay/issues">Report Issue</a>
+  </p>
+</div>
 
-Antigravity Relay is a VS Code / Antigravity extension that manages multiple Google Antigravity accounts, monitors 5-hour sliding and 7-day weekly quotas in real time, supports seamless hot-switching without restarting the IDE, and automatically rotates to the highest-quota account when usage approaches a configured threshold.
+---
+
+## Overview
+
+**Antigravity Relay** is an extension for **Antigravity IDE** and VS Code-compatible editors that keeps your AI coding sessions running uninterrupted across multiple Google Antigravity accounts. It tracks both **5-hour sliding** and **7-day weekly** quotas in real time, hot-swaps active credentials via internal IPC without restarting your IDE window, and automatically rotates away from exhausted (`<= 5%`, `0%`, or `429`) accounts once running agent tasks finish.
+
+| Capability | What It Does |
+| --- | --- |
+| **Zero-Downtime Hot Switch** | Injects credentials + fires `antigravity.handleAuthRefresh` IPC while preserving open tabs, terminals, and editor state (`hot` mode), with `safe` and `advanced` fallbacks. |
+| **Task-Aware Auto-Rotate** | Watches live `trajectorySummaries` state (`RUNNING` / `BUSY` / subagents). Never interrupts an active run—queues `Waiting for task` and switches immediately on `IDLE`. |
+| **Compact Active Models** | Filters to live `agentModelSorts` models and deduplicates `-low`, `-medium`, `-high`, `-xhigh` variants into clean per-model quota cards. |
+| **Auto-Rotate Relay Card** | Adjust auto-rotation settings, view live waiting/active status, see the last rotation event, and import backup account folders directly inside the Dashboard. |
+| **Local Token Analytics** | Incrementally scans local `~/.gemini/antigravity` logs with zero network overhead to chart gross vs. billed tokens, cache hit rates, and per-model usage. |
+
+---
+
+## Installation
+
+### 1. From Antigravity IDE Extensions Panel (Open VSX)
+
+Available directly on the **[Open VSX Registry](https://open-vsx.org/extension/phuonghuster7/antigravity-relay)**:
+
+1. Open Extensions in Antigravity IDE (`Ctrl+Shift+X`) and search for **`Antigravity Relay`** or **`phuonghuster7.antigravity-relay`**.
+2. Or install via Quick Open (`Ctrl+P`):
+
+```text
+ext install phuonghuster7.antigravity-relay
+```
+
+3. Or install from CLI:
+
+```powershell
+antigravity-ide --install-extension phuonghuster7.antigravity-relay
+```
+
+### 2. From GitHub Releases (`.vsix`)
+
+Download the latest `.vsix` package from **[GitHub Releases](https://github.com/phuonghuster7/antigravity-relay/releases)** and install:
+
+```powershell
+antigravity-ide --install-extension antigravity-relay-1.1.1.vsix
+```
+
+### 3. Build from Source
+
+```bash
+git clone https://github.com/phuonghuster7/antigravity-relay.git
+cd antigravity-relay
+npm install --omit=dev
+npx @vscode/vsce package
+```
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    A["Active Account Poll (default 45s)"] --> B{"Quota <= Threshold\nor 0% / 429?"}
+    B -- "No" --> A
+    B -- "Yes" --> C{"Agent Task Running?\n(trajectorySummaries)"}
+    C -- "Busy" --> D["Show Waiting Indicator\nListen for IDLE"]
+    D --> C
+    C -- "Idle" --> E["Pick Highest-Quota\nValid Backup Account"]
+    E --> F["Hot Switch (DB + CLI + IPC)\n& Show IDE Notification"]
+```
+
+---
 
 ## Key Features
 
-- **Hot Account Switching (Zero IDE Restart)**: Updates IDE memory via internal IPC and synchronizes local credentials/databases in-place while keeping open windows and tabs intact (`hot` mode), with `safe` (manual restart) and `advanced` (full process restart) fallbacks.
-- **Automatic Quota Rotation**: Polls the active account's quota on a configurable interval and automatically hot-switches to the highest-quota saved account once remaining quota drops to or below the threshold—deferring cleanly while any chat or agent task is running and switching immediately upon idle.
-- **Dual-Window Quota Dashboard & Status Bar**: Displays 5-hour sliding and 7-day weekly quotas side by side across card and list views, backed by disk persistence for instant startup rendering and three-color status bar indicators.
-- **Native Model Group Management**: Syncs official `quota_groups` from Google PA, supports custom group aliases, ordering, reference account selection, and ghost-group cleanup.
-- **Local Token Usage Analytics**: Incrementally scans local `~/.gemini/antigravity` session logs with zero network overhead to report gross vs. billed tokens, cache hit rates, and per-model breakdowns across Today, Yesterday, Last 7 Days, and Last 30 Days.
-- **OAuth & Refresh Token Sync**: Supports browser OAuth authorization, direct refresh-token login, single-token export, JSON batch export/import, and folder-based backup import (`antigravityRelay.importAccountsFromFolder`) for cross-device or local pool migration.
-- **Cross-Platform Diagnostics**: Full Windows, macOS, and Linux support with environment diagnostics and switching logs (`%TEMP%/agy_relay_switch_*.log`).
+- **Dual-Window Status Bar & Dashboard**: Side-by-side 5-hour sliding and 7-day weekly progress bars across Card and List views, persisted locally for instant startup rendering.
+- **Anti-Crash & Anti-Bounce Guardrails**: Rate-limits backend subprocess restarts, enforces cooldowns between automatic rotations (`4m`) and exhausted/error candidates (`5m` / `15m`), and skips disabled accounts.
+- **Native Model Group Management**: Syncs official `quota_groups`, supports custom aliases, ordering, reference account selection, and ghost-group cleanup.
+- **Backup & Pool Import**: Supports browser OAuth, Refresh Token login, single/batch JSON export & import, and **Import Folder...** (`antigravityRelay.importAccountsFromFolder`) to merge saved account directories safely without overwriting existing accounts.
+- **Cross-Platform Diagnostics**: Windows, macOS, and Linux support with environment checks and rotating switch logs (`%TEMP%/agy_relay_switch_*.log`).
 
-## What's New in v1.1.1
+---
 
-- **Active Model Compaction**: Filters quota snapshots to active `agentModelSorts` models and deduplicates thinking-level variants (`-low`, `-medium`, `-high`, `-xhigh`, `-tiered-*`, `-sonar`) across both newly fetched snapshots and cached Dashboard cards/rows.
+## Configuration
 
-## What's New in v1.1.0
+Core settings can be edited directly in the **Dashboard → Auto-Rotate Relay** panel or in VS Code / Antigravity `settings.json`:
 
-- **Dashboard Auto-Rotate Controls**: Configure `autoRotateQuota`, `autoRotateThreshold`, `autoRotateGroup`, and `autoRotatePollSeconds` directly inside the Dashboard **Auto-Rotate Relay** panel with instant global config persistence.
-- **Live Waiting-Task Status**: Displays real-time auto-rotate state (`Active`, `Disabled`, `Waiting for task`, `Switching...`) and the most recent automatic switch timestamp and accounts.
-- **Import Accounts from Backup Folder**: Added `antigravityRelay.importAccountsFromFolder` (and the **Import Folder...** Dashboard button) to import saved account JSON files and optional `model_groups.json` from any local backup folder without overwriting existing accounts.
+| Setting | Description | Default |
+| --- | --- | --- |
+| `antigravityRelay.autoRotateQuota` | Automatically hot-switch when active quota drops to or below threshold. | `true` |
+| `antigravityRelay.autoRotateThreshold` | Percentage threshold (`0`–`50%`) that triggers auto-rotation. | `5` |
+| `antigravityRelay.autoRotateGroup` | Monitored model group (`auto`, `claude`, `gemini`). | `"auto"` |
+| `antigravityRelay.autoRotatePollSeconds` | Lightweight active-account poll interval in seconds (`15`–`300`). | `45` |
+| `antigravityRelay.switchMode` | Switching strategy: `hot`, `safe`, or `advanced`. | `"hot"` |
 
-## Commands
+<details>
+<summary><strong>All Settings & Commands Reference</strong></summary>
+
+### Additional Settings
+
+| Setting | Description | Default |
+| --- | --- | --- |
+| `antigravityRelay.autoRefreshInterval` | Full quota refresh interval in minutes (`1`–`60`). | `5` |
+| `antigravityRelay.hotRestartLanguageServer` | Restart background language server / hub subprocess during `hot` switches. | `true` |
+| `antigravityRelay.targetClient` | Target database(s) to sync (`all`, `ide`, `app_cli`). | `"all"` |
+| `antigravityRelay.databasePathOverride` | Custom path to Antigravity IDE `state.vscdb`. | `""` |
+| `antigravityRelay.antigravityExecutablePath` | Per-OS executable path overrides (`win32`, `darwin`, `linux`). | `{}` |
+| `antigravityRelay.processWaitSeconds` | Process stop/start wait timeout in seconds (`5`–`60`). | `10` |
+
+### Commands (`Ctrl+Shift+P`)
 
 | Command | Description |
 | --- | --- |
-| `antigravityRelay.openDashboard` | Open the Antigravity Relay account management dashboard |
+| `antigravityRelay.openDashboard` | Open the Antigravity Relay dashboard |
 | `antigravityRelay.addAccount` | Add a new account via OAuth |
 | `antigravityRelay.switchAccount` | Switch to a saved account |
 | `antigravityRelay.refreshAccounts` | Refresh account list |
@@ -47,50 +151,25 @@ Antigravity Relay is a VS Code / Antigravity extension that manages multiple Goo
 | `antigravityRelay.diagnoseEnvironment` | Run environment, DB, and executable diagnostics |
 | `antigravityRelay.openSwitchLogs` | Open the account switching logs directory |
 
-## Configuration
+</details>
 
-| Setting | Description | Default |
-| --- | --- | --- |
-| `antigravityRelay.autoRefreshInterval` | Automatic quota refresh interval in minutes (`1`-`60`). | `5` |
-| `antigravityRelay.switchMode` | Switching mode: `hot`, `safe`, or `advanced`. | `"hot"` |
-| `antigravityRelay.hotRestartLanguageServer` | Restart background language server / hub subprocess during `hot` switches. | `true` |
-| `antigravityRelay.autoRotateQuota` | Automatically hot-switch when active quota drops to or below threshold. | `true` |
-| `antigravityRelay.autoRotateThreshold` | Quota percentage threshold (`0`-`50%`) that triggers rotation. | `5` |
-| `antigravityRelay.autoRotateGroup` | Model group monitored for auto-rotation (`auto`, `claude`, `gemini`). | `"auto"` |
-| `antigravityRelay.autoRotatePollSeconds` | Active account poll interval in seconds (`15`-`300`). | `45` |
-| `antigravityRelay.targetClient` | Target database(s) to sync (`all`, `ide`, `app_cli`). | `"all"` |
-| `antigravityRelay.databasePathOverride` | Custom path to Antigravity IDE `state.vscdb`. | `""` |
-| `antigravityRelay.antigravityExecutablePath` | Per-OS executable path overrides (`win32`, `darwin`, `linux`). | `{}` |
-| `antigravityRelay.processWaitSeconds` | Process stop/start wait timeout in seconds (`5`-`60`). | `10` |
+---
 
-## Data & Logs
+## Data & Privacy
 
-- Local extension state and account cache are stored in `~/.antigravity_relay` (override via `ANTIGRAVITY_RELAY_DATA_DIR`).
-- Switch diagnostic logs are written to your system temp directory as `agy_relay_switch_*.log`.
+- Account index, cached quotas, and group preferences are stored locally in `~/.antigravity_relay` (override with `ANTIGRAVITY_RELAY_DATA_DIR`).
+- Switch logs are stored locally in your system temp directory (`agy_relay_switch_*.log`).
+- No telemetry or third-party analytics endpoints are used—requests communicate strictly with official Google OAuth / Cloud Code endpoints.
 
-## Installation
+---
 
-- **Extension ID**: `phuonghuster7.antigravity-relay`
-- **Repository & Releases**: [https://github.com/phuonghuster7/antigravity-relay](https://github.com/phuonghuster7/antigravity-relay)
+## Changelog
 
-Install from a packaged `.vsix` release:
+- **v1.1.1**: Published to Open VSX (`phuonghuster7.antigravity-relay`), added active `agentModelSorts` filtering and thinking-level variant compaction (`-low`/`-medium`/`-high`/`-xhigh`) across fetcher and Dashboard views.
+- **v1.1.0**: Added in-Dashboard **Auto-Rotate Relay** controls, live `Waiting for task` status + last rotation history, and **Import Folder...** backup account merger.
+- **v1.0.0**: Standalone release with zero-downtime `hot` switch, task-aware auto-rotation, dual-window quota bars, and local token analytics.
 
-```bash
-git clone https://github.com/phuonghuster7/antigravity-relay.git
-cd antigravity-relay
-npm install --omit=dev
-npx @vscode/vsce package
-code --install-extension antigravity-relay-1.1.1.vsix
-```
-
-For bug reports and feature requests, open an issue at [https://github.com/phuonghuster7/antigravity-relay/issues](https://github.com/phuonghuster7/antigravity-relay/issues).
-
-## Packaging
-
-```bash
-npm run check
-npx @vscode/vsce package
-```
+---
 
 ## License
 

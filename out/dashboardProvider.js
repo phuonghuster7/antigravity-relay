@@ -40,14 +40,27 @@ const modelGroupManager_1 = require("./modelGroupManager");
 const tokenStatsManager_1 = require("./tokenStatsManager");
 const i18n_1 = require("./i18n");
 class DashboardProvider {
+    static setLogger(fn) {
+        DashboardProvider._logger = typeof fn === 'function' ? fn : null;
+    }
+    static _log(msg) {
+        try {
+            if (DashboardProvider._logger) {
+                DashboardProvider._logger(msg);
+            }
+        }
+        catch (_) { }
+    }
     static createOrShow(extensionUri) {
         const column = vscode.window.activeTextEditor
             ? vscode.window.activeTextEditor.viewColumn
             : undefined;
         if (DashboardProvider._currentPanel) {
+            DashboardProvider._log('[Dashboard] Revealing existing panel');
             DashboardProvider._currentPanel._panel.reveal(column);
             return;
         }
+        DashboardProvider._log('[Dashboard] Creating new panel');
         const panel = vscode.window.createWebviewPanel(DashboardProvider.viewType, 'Antigravity Relay', column || vscode.ViewColumn.One, {
             enableScripts: true,
             retainContextWhenHidden: true,
@@ -57,15 +70,25 @@ class DashboardProvider {
     }
     static revive(panel, extensionUri) {
         if (DashboardProvider._currentPanel && DashboardProvider._currentPanel._panel !== panel) {
+            DashboardProvider._log('[Dashboard] Disposing duplicate restored panel in favor of active panel');
             try {
-                DashboardProvider._currentPanel.dispose();
+                panel.dispose();
             }
             catch (_) { }
+            try {
+                DashboardProvider._currentPanel._panel.reveal();
+            }
+            catch (_) { }
+            return;
         }
-        panel.webview.options = {
-            enableScripts: true,
-            localResourceRoots: [extensionUri]
-        };
+        DashboardProvider._log('[Dashboard] Reviving restored panel');
+        try {
+            panel.webview.options = {
+                enableScripts: true,
+                localResourceRoots: [extensionUri]
+            };
+        }
+        catch (_) { }
         DashboardProvider._currentPanel = new DashboardProvider(panel, extensionUri);
     }
     static refresh() {
@@ -101,9 +124,30 @@ class DashboardProvider {
         this._panel.webview.onDidReceiveMessage(async (message) => {
             try {
                 switch (message.command) {
+                    case 'ping':
+                        this._panel.webview.postMessage({ command: 'pong', ts: Date.now() });
+                        return;
                     case 'switch':
-                        await vscode.commands.executeCommand('antigravityRelay.switchAccount', { accountId: message.accountId, email: message.email });
-                        this._update();
+                        DashboardProvider._log(`[Dashboard] Received switch request: ${message.email || message.accountId}`);
+                        try {
+                            this._panel.webview.postMessage({ command: 'switchAck', accountId: message.accountId });
+                        }
+                        catch (_) { }
+                        try {
+                            await vscode.commands.executeCommand('antigravityRelay.switchAccount', { accountId: message.accountId, email: message.email });
+                        }
+                        finally {
+                            try {
+                                await this._update();
+                            }
+                            catch (updErr) {
+                                DashboardProvider._log(`[Dashboard] Post-switch _update warning: ${updErr && updErr.message ? updErr.message : updErr}`);
+                            }
+                            try {
+                                this._panel.webview.postMessage({ command: 'switchDone', accountId: message.accountId });
+                            }
+                            catch (_) { }
+                        }
                         return;
                     case 'refresh':
                         await vscode.commands.executeCommand('antigravityRelay.refreshAccount', message.accountId);
@@ -2336,6 +2380,10 @@ class DashboardProvider {
                             renderListView();
                         } else if (message.command === 'tokenStatsData') {
                             renderTokenStats(message.data);
+                        } else if (message.command === 'switchAck') {
+                            onSwitchAck(message.accountId);
+                        } else if (message.command === 'switchDone') {
+                            resetSwitchButtons();
                         }
                     });
 
@@ -3757,13 +3805,70 @@ function render() {
                         }
                     });
 
+                    let _activeSwitchAckTimer = null;
+                    let _activeSwitchDoneTimer = null;
+                    let _touchedSwitchBtns = [];
+
+                    function showSwitchNotice(text, isError = true) {
+                        let el = document.getElementById('relay-switch-notice');
+                        if (!el) {
+                            el = document.createElement('div');
+                            el.id = 'relay-switch-notice';
+                            el.style.cssText = 'position:fixed;bottom:18px;right:18px;z-index:99999;max-width:420px;padding:10px 14px;border-radius:8px;font-size:12px;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,0.45);border:1px solid rgba(248,113,113,0.5);background:#1f1215;color:#fecaca;';
+                            document.body.appendChild(el);
+                        }
+                        if (!isError) {
+                            el.style.borderColor = 'rgba(56,189,248,0.45)';
+                            el.style.background = '#0f172a';
+                            el.style.color = '#e0f2fe';
+                        }
+                        el.textContent = text;
+                        el.style.display = 'block';
+                        setTimeout(() => {
+                            if (el) el.style.display = 'none';
+                        }, 8000);
+                    }
+
+                    function resetSwitchButtons() {
+                        if (_activeSwitchAckTimer) {
+                            clearTimeout(_activeSwitchAckTimer);
+                            _activeSwitchAckTimer = null;
+                        }
+                        if (_activeSwitchDoneTimer) {
+                            clearTimeout(_activeSwitchDoneTimer);
+                            _activeSwitchDoneTimer = null;
+                        }
+                        _touchedSwitchBtns.forEach(({ el, html, wasDisabled }) => {
+                            try {
+                                el.disabled = wasDisabled;
+                                el.style.opacity = '';
+                                el.innerHTML = html;
+                            } catch (_) {}
+                        });
+                        _touchedSwitchBtns = [];
+                    }
+
+                    function onSwitchAck() {
+                        if (_activeSwitchAckTimer) {
+                            clearTimeout(_activeSwitchAckTimer);
+                            _activeSwitchAckTimer = null;
+                        }
+                        if (_activeSwitchDoneTimer) {
+                            clearTimeout(_activeSwitchDoneTimer);
+                        }
+                        _activeSwitchDoneTimer = setTimeout(() => {
+                            resetSwitchButtons();
+                            showSwitchNotice('⚠️ Switch took longer than expected; please check Output → Antigravity Relay.');
+                        }, 25000);
+                    }
+
                     function switchAccount(id, email) {
+                        resetSwitchButtons();
                         const btns = document.querySelectorAll('button[onclick*="switchAccount"]');
-                        const touched = [];
                         btns.forEach(b => {
                             const oc = b.getAttribute('onclick') || '';
                             if (oc.includes(id)) {
-                                touched.push({ el: b, html: b.innerHTML, wasDisabled: b.disabled });
+                                _touchedSwitchBtns.push({ el: b, html: b.innerHTML, wasDisabled: b.disabled });
                                 b.disabled = true;
                                 b.style.opacity = '0.6';
                                 if (!b.classList.contains('icon-btn')) {
@@ -3771,14 +3876,14 @@ function render() {
                                 }
                             }
                         });
+                        _activeSwitchAckTimer = setTimeout(() => {
+                            resetSwitchButtons();
+                            showSwitchNotice('⚠️ No response from Extension Host. If you restarted Extension Host, close this tab and reopen Antigravity Relay from the status bar.');
+                        }, 3500);
                         try {
                             vscode.postMessage({ command: 'switch', accountId: id, email: email });
                         } catch (err) {
-                            touched.forEach(({ el, html, wasDisabled }) => {
-                                el.disabled = wasDisabled;
-                                el.style.opacity = '';
-                                el.innerHTML = html;
-                            });
+                            resetSwitchButtons();
                         }
                     }
                     function refreshAccount(id, btn) {

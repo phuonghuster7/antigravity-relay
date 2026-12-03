@@ -76,6 +76,25 @@ function getVisualWidth(str) {
 function activate(context) {
     // Ensure Antigravity Relay data directory exists
     (0, constants_1.migrateDataDir)();
+    const outputChannel = typeof vscode.window.createOutputChannel === 'function'
+        ? vscode.window.createOutputChannel('Antigravity Relay')
+        : null;
+    if (outputChannel && context && Array.isArray(context.subscriptions)) {
+        context.subscriptions.push(outputChannel);
+    }
+    const logRelay = (msg) => {
+        const line = `[${new Date().toISOString()}] ${msg}`;
+        console.log(msg);
+        try {
+            if (outputChannel) {
+                outputChannel.appendLine(line);
+            }
+        }
+        catch (_) { }
+    };
+    if (typeof dashboardProvider_1.DashboardProvider.setLogger === 'function') {
+        dashboardProvider_1.DashboardProvider.setLogger(logRelay);
+    }
     const getConfiguredDbPath = () => {
         const config = vscode.workspace.getConfiguration('antigravityRelay');
         const targetClient = config.get('targetClient', 'all');
@@ -1591,6 +1610,7 @@ function activate(context) {
     let switchAccountCommand = vscode.commands.registerCommand('antigravityRelay.switchAccount', async (item) => {
         try {
             const accountId = typeof item === 'string' ? item : (item && item.accountId);
+            logRelay(`[Switch] Command invoked (accountId=${accountId || 'MISSING'})`);
             if (!accountId) {
                 vscode.window.showWarningMessage((0, i18n_1.t)('switchNoAccountSelected'));
                 return;
@@ -1598,6 +1618,7 @@ function activate(context) {
             const targetLabel = (item && typeof item === 'object' && item.email) ? item.email : accountId;
             const config = vscode.workspace.getConfiguration('antigravityRelay');
             const switchMode = config.get('switchMode', 'hot');
+            logRelay(`[Switch] Mode=${switchMode}, target=${targetLabel}`);
             if (switchMode === 'hot') {
                 await vscode.window.withProgress({
                     location: vscode.ProgressLocation.Notification,
@@ -1608,6 +1629,7 @@ function activate(context) {
                         progress.report({ message: (0, i18n_1.t)('loadingAccountInfo') });
                         const account = accountManager_1.AccountManager.loadAccount(accountId);
                         const token = await ensureValidAccountToken(account, progress);
+                        logRelay(`[Switch] Token ready for ${account.email}`);
                         account.last_used = Date.now();
                         accountManager_1.AccountManager.saveAccount(account);
                         const index = accountManager_1.AccountManager.loadIndex();
@@ -1629,6 +1651,7 @@ function activate(context) {
                             systemCredential: account.system_credential,
                             restartBackend
                         });
+                        logRelay(`[Switch] executeHotSwitch result: ${JSON.stringify(hotRes)}`);
                         accountTreeProvider.refresh();
                         dashboardProvider_1.DashboardProvider.refresh();
                         await updateStatusBar({ skipAutoRotate: true });
@@ -1643,6 +1666,7 @@ function activate(context) {
                         }
                     }
                     catch (e) {
+                        logRelay(`[Switch] Hot switch error: ${e && e.stack ? e.stack : e}`);
                         vscode.window.showErrorMessage((0, i18n_1.t)('switchFailed', e.message));
                     }
                 });

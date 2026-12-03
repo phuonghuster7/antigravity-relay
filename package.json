@@ -2,7 +2,7 @@
 	"name": "antigravity-relay",
 	"displayName": "Antigravity Relay",
 	"description": "%extension.description%",
-	"version": "1.1.3",
+	"version": "1.1.4",
 	"publisher": "phuonghuster7",
 	"license": "MIT",
 	"icon": "resources/icon.png",
@@ -21,7 +21,8 @@
 		"Other"
 	],
 	"activationEvents": [
-		"onStartupFinished"
+		"onStartupFinished",
+		"onWebviewPanel:antigravityRelayDashboard"
 	],
 	"main": "./out/extension.js",
 	"contributes": {

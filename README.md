@@ -67,7 +67,7 @@ antigravity-ide --install-extension phuonghuster7.antigravity-relay
 Download the latest `.vsix` package from **[GitHub Releases](https://github.com/phuonghuster7/antigravity-relay/releases)** and install:
 
 ```powershell
-antigravity-ide --install-extension antigravity-relay-1.1.2.vsix
+antigravity-ide --install-extension antigravity-relay-1.1.3.vsix
 ```
 
 ### 3. Build from Source
@@ -166,6 +166,7 @@ Core settings can be edited directly in the **Dashboard → Auto-Rotate Relay** 
 
 ## Changelog
 
+- **v1.1.3**: Registered `WebviewPanelSerializer` (`DashboardProvider.revive`) so open Dashboard tabs stay responsive across Extension Host restarts, added instant `⏳ Switching...` button feedback, hardened `switchAccount` argument/error handling, and added explicit reload warning when backend restarts hit the safety rate limit.
 - **v1.1.2**: Added reset-aware cache sorting (tracking 5h & weekly resets, skipping accounts still waiting for reset, and moving exhausted accounts to the end of the queue), early-stop single-probe candidate validation, randomized poll jitter (±20%), hourly rotation cap (`antigravityRelay.maxAutoRotatesPerHour`), and staggered sequential `refreshAllAccounts`.
 - **v1.1.1**: Published to Open VSX (`phuonghuster7.antigravity-relay`), added active `agentModelSorts` filtering and thinking-level variant compaction (`-low`/`-medium`/`-high`/`-xhigh`) across fetcher and Dashboard views.
 - **v1.1.0**: Added in-Dashboard **Auto-Rotate Relay** controls, live `Waiting for task` status + last rotation history, and **Import Folder...** backup account merger.

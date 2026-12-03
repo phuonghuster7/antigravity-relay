@@ -950,6 +950,7 @@ function activate(context) {
                 refreshToken: best.token.refresh_token,
                 expiry: best.token.expiry_timestamp,
                 email: best.account.email,
+                name: best.account.name,
                 dbPaths: targetDbPaths,
                 idToken: best.token.id_token,
                 systemCredential: best.account.system_credential,
@@ -975,12 +976,15 @@ function activate(context) {
             }
             pendingAutoRotate = null;
             stopWaitingForTask();
-            console.log(`[Relay][AutoRotate] Switched ${fromAccount.email} -> ${best.account.email} (${Math.round(best.pct)}% left | prev: ${triggerEval.label}, ipcUpdated=${hotRes.ipcUpdated})`);
+            console.log(`[Relay][AutoRotate] Switched ${fromAccount.email} -> ${best.account.email} (${Math.round(best.pct)}% left | prev: ${triggerEval.label}, ipcUpdated=${hotRes.ipcUpdated}, backendRestarted=${hotRes.backendRestarted}, rateLimited=${hotRes.backendRestartSkippedByRateLimit})`);
             accountTreeProvider.refresh();
             dashboardProvider_1.DashboardProvider.refresh();
             await updateStatusBar({ skipAutoRotate: true });
             const msg = (0, i18n_1.t)('autoRotateSwitched', fromAccount.email, best.account.email, Math.round(best.pct), triggerEval.label);
-            if (hotRes.ipcUpdated) {
+            if (hotRes.ipcUpdated && hotRes.backendRestartSkippedByRateLimit) {
+                vscode.window.showWarningMessage(`${msg} (${(0, i18n_1.t)('switchSuccessHotRateLimited', best.account.email)})`);
+            }
+            else if (hotRes.ipcUpdated) {
                 vscode.window.showInformationMessage(msg);
             }
             else {
@@ -1585,93 +1589,100 @@ function activate(context) {
         }
     });
     let switchAccountCommand = vscode.commands.registerCommand('antigravityRelay.switchAccount', async (item) => {
-        const accountId = item.accountId;
-        if (!accountId) {
-            return;
-        }
-        const config = vscode.workspace.getConfiguration('antigravityRelay');
-        const switchMode = config.get('switchMode', 'hot');
-        if (switchMode === 'hot') {
-            await vscode.window.withProgress({
-                location: vscode.ProgressLocation.Notification,
-                title: (0, i18n_1.t)('switchingAccount'),
-                cancellable: false
-            }, async (progress) => {
+        try {
+            const accountId = typeof item === 'string' ? item : (item && item.accountId);
+            if (!accountId) {
+                vscode.window.showWarningMessage((0, i18n_1.t)('switchNoAccountSelected'));
+                return;
+            }
+            const targetLabel = (item && typeof item === 'object' && item.email) ? item.email : accountId;
+            const config = vscode.workspace.getConfiguration('antigravityRelay');
+            const switchMode = config.get('switchMode', 'hot');
+            if (switchMode === 'hot') {
+                await vscode.window.withProgress({
+                    location: vscode.ProgressLocation.Notification,
+                    title: (0, i18n_1.t)('switchingAccount'),
+                    cancellable: false
+                }, async (progress) => {
+                    try {
+                        progress.report({ message: (0, i18n_1.t)('loadingAccountInfo') });
+                        const account = accountManager_1.AccountManager.loadAccount(accountId);
+                        const token = await ensureValidAccountToken(account, progress);
+                        account.last_used = Date.now();
+                        accountManager_1.AccountManager.saveAccount(account);
+                        const index = accountManager_1.AccountManager.loadIndex();
+                        index.current_account_id = accountId;
+                        accountManager_1.AccountManager.saveIndex(index);
+                        setPendingAutoRotate(null);
+                        stopWaitingForTask();
+                        const targetDbPaths = getActiveDbPathsList();
+                        const restartBackend = config.get('hotRestartLanguageServer', true);
+                        const hotRes = await switcherProxy_1.SwitcherProxy.executeHotSwitch({
+                            vscodeApi: vscode,
+                            accessToken: token.access_token,
+                            refreshToken: token.refresh_token,
+                            expiry: token.expiry_timestamp,
+                            email: account.email,
+                            name: account.name,
+                            dbPaths: targetDbPaths,
+                            idToken: token.id_token,
+                            systemCredential: account.system_credential,
+                            restartBackend
+                        });
+                        accountTreeProvider.refresh();
+                        dashboardProvider_1.DashboardProvider.refresh();
+                        await updateStatusBar({ skipAutoRotate: true });
+                        if (hotRes.ipcUpdated && hotRes.backendRestartSkippedByRateLimit) {
+                            vscode.window.showWarningMessage((0, i18n_1.t)('switchSuccessHotRateLimited', account.email));
+                        }
+                        else if (hotRes.ipcUpdated) {
+                            vscode.window.showInformationMessage((0, i18n_1.t)('switchSuccessHot', account.email));
+                        }
+                        else {
+                            vscode.window.showWarningMessage((0, i18n_1.t)('switchSuccessHotFallback', account.email));
+                        }
+                    }
+                    catch (e) {
+                        vscode.window.showErrorMessage((0, i18n_1.t)('switchFailed', e.message));
+                    }
+                });
+                return;
+            }
+            const message = switchMode === 'safe'
+                ? (0, i18n_1.t)('switchConfirmSafe', targetLabel)
+                : (0, i18n_1.t)('switchConfirmAdvanced', targetLabel);
+            const confirm = await vscode.window.showWarningMessage(message, { modal: true }, (0, i18n_1.t)('confirm'));
+            if (confirm !== (0, i18n_1.t)('confirm')) {
+                return;
+            }
+            if (switchMode === 'safe') {
+                // Safe mode: update target databases and account index without killing/restarting IDE
                 try {
-                    progress.report({ message: (0, i18n_1.t)('loadingAccountInfo') });
+                    const targetDbPaths = getActiveDbPathsList();
                     const account = accountManager_1.AccountManager.loadAccount(accountId);
-                    const token = await ensureValidAccountToken(account, progress);
+                    if (account.token) {
+                        await dbManager_1.DBManager.injectToken(account.token.access_token, account.token.refresh_token, account.token.expiry_timestamp, account.email, targetDbPaths, account.token.id_token);
+                        switcherProxy_1.SwitcherProxy.syncSystemKeyring(account.token.access_token, account.token.refresh_token, account.token.expiry_timestamp, account.email, account.token.id_token, account.system_credential);
+                    }
+                }
+                catch (injectErr) {
+                    console.warn('[Relay] Safe mode injection warning:', injectErr);
+                }
+                const index = accountManager_1.AccountManager.loadIndex();
+                index.current_account_id = accountId;
+                accountManager_1.AccountManager.saveIndex(index);
+                // Update last active timestamp
+                try {
+                    const account = accountManager_1.AccountManager.loadAccount(accountId);
                     account.last_used = Date.now();
                     accountManager_1.AccountManager.saveAccount(account);
-                    const index = accountManager_1.AccountManager.loadIndex();
-                    index.current_account_id = accountId;
-                    accountManager_1.AccountManager.saveIndex(index);
-                    setPendingAutoRotate(null);
-                    stopWaitingForTask();
-                    const targetDbPaths = getActiveDbPathsList();
-                    const restartBackend = config.get('hotRestartLanguageServer', true);
-                    const hotRes = await switcherProxy_1.SwitcherProxy.executeHotSwitch({
-                        vscodeApi: vscode,
-                        accessToken: token.access_token,
-                        refreshToken: token.refresh_token,
-                        expiry: token.expiry_timestamp,
-                        email: account.email,
-                        dbPaths: targetDbPaths,
-                        idToken: token.id_token,
-                        systemCredential: account.system_credential,
-                        restartBackend
-                    });
-                    accountTreeProvider.refresh();
-                    dashboardProvider_1.DashboardProvider.refresh();
-                    await updateStatusBar({ skipAutoRotate: true });
-                    if (hotRes.ipcUpdated) {
-                        vscode.window.showInformationMessage((0, i18n_1.t)('switchSuccessHot', account.email));
-                    }
-                    else {
-                        vscode.window.showWarningMessage((0, i18n_1.t)('switchSuccessHotFallback', account.email));
-                    }
                 }
-                catch (e) {
-                    vscode.window.showErrorMessage((0, i18n_1.t)('switchFailed', e.message));
-                }
-            });
-            return;
-        }
-        const message = switchMode === 'safe'
-            ? (0, i18n_1.t)('switchConfirmSafe', item.email)
-            : (0, i18n_1.t)('switchConfirmAdvanced', item.email);
-        const confirm = await vscode.window.showWarningMessage(message, { modal: true }, (0, i18n_1.t)('confirm'));
-        if (confirm !== (0, i18n_1.t)('confirm')) {
-            return;
-        }
-        if (switchMode === 'safe') {
-            // Safe mode: update target databases and account index without killing/restarting IDE
-            try {
-                const targetDbPaths = getActiveDbPathsList();
-                const account = accountManager_1.AccountManager.loadAccount(accountId);
-                if (account.token) {
-                    await dbManager_1.DBManager.injectToken(account.token.access_token, account.token.refresh_token, account.token.expiry_timestamp, account.email, targetDbPaths, account.token.id_token);
-                    switcherProxy_1.SwitcherProxy.syncSystemKeyring(account.token.access_token, account.token.refresh_token, account.token.expiry_timestamp, account.email, account.token.id_token, account.system_credential);
-                }
+                catch (e) { }
+                accountTreeProvider.refresh();
+                dashboardProvider_1.DashboardProvider.refresh();
+                vscode.window.showInformationMessage((0, i18n_1.t)('switchConfirmSafe', targetLabel).split('\n\n')[0] + ' (Safe Mode)');
+                return;
             }
-            catch (injectErr) {
-                console.warn('[Relay] Safe mode injection warning:', injectErr);
-            }
-            const index = accountManager_1.AccountManager.loadIndex();
-            index.current_account_id = accountId;
-            accountManager_1.AccountManager.saveIndex(index);
-            // Update last active timestamp
-            try {
-                const account = accountManager_1.AccountManager.loadAccount(accountId);
-                account.last_used = Date.now();
-                accountManager_1.AccountManager.saveAccount(account);
-            }
-            catch (e) { }
-            accountTreeProvider.refresh();
-            dashboardProvider_1.DashboardProvider.refresh();
-            vscode.window.showInformationMessage((0, i18n_1.t)('switchConfirmSafe', item.email).split('\n\n')[0] + ' (Safe Mode)');
-            return;
-        }
         // Advanced mode: pre-check environment
         const dbPathOverride = config.get('databasePathOverride', '');
         const exePathConfig = config.get('antigravityExecutablePath', {});
@@ -1731,6 +1742,10 @@ function activate(context) {
                 vscode.window.showErrorMessage(`Switch failed: ${e.message}`);
             }
         });
+        }
+        catch (outerErr) {
+            vscode.window.showErrorMessage((0, i18n_1.t)('switchFailed', outerErr && outerErr.message ? outerErr.message : String(outerErr)));
+        }
     });
     let openDashboardCommand = vscode.commands.registerCommand('antigravityRelay.openDashboard', async () => {
         // Phase 0: Open panel immediately using cached data (0 latency)
@@ -2528,6 +2543,13 @@ function activate(context) {
         }
         return { imported, skipped, cancelled: false };
     });
+    if (typeof vscode.window.registerWebviewPanelSerializer === 'function') {
+        context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(dashboardProvider_1.DashboardProvider.viewType, {
+            async deserializeWebviewPanel(webviewPanel) {
+                dashboardProvider_1.DashboardProvider.revive(webviewPanel, context.extensionUri);
+            }
+        }));
+    }
     context.subscriptions.push(refreshCommand, addAccountCommand, switchAccountCommand, deleteAccountCommand, openDashboardCommand, refreshAccountCommand, refreshAllAccountsCommand, openSwitchLogsCommand, diagnoseEnvironmentCommand, refreshTokenStatsCommand, getAutoRotateStatusCommand, importAccountsFromFolderCommand);
     // --- Startup sync with IDE live login state ---
     setTimeout(async () => {

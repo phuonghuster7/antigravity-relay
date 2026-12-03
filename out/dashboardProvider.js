@@ -55,6 +55,19 @@ class DashboardProvider {
         });
         DashboardProvider._currentPanel = new DashboardProvider(panel, extensionUri);
     }
+    static revive(panel, extensionUri) {
+        if (DashboardProvider._currentPanel && DashboardProvider._currentPanel._panel !== panel) {
+            try {
+                DashboardProvider._currentPanel.dispose();
+            }
+            catch (_) { }
+        }
+        panel.webview.options = {
+            enableScripts: true,
+            localResourceRoots: [extensionUri]
+        };
+        DashboardProvider._currentPanel = new DashboardProvider(panel, extensionUri);
+    }
     static refresh() {
         if (DashboardProvider._currentPanel) {
             DashboardProvider._currentPanel._update();
@@ -3745,7 +3758,28 @@ function render() {
                     });
 
                     function switchAccount(id, email) {
-                        vscode.postMessage({ command: 'switch', accountId: id, email: email });
+                        const btns = document.querySelectorAll('button[onclick*="switchAccount"]');
+                        const touched = [];
+                        btns.forEach(b => {
+                            const oc = b.getAttribute('onclick') || '';
+                            if (oc.includes(id)) {
+                                touched.push({ el: b, html: b.innerHTML, wasDisabled: b.disabled });
+                                b.disabled = true;
+                                b.style.opacity = '0.6';
+                                if (!b.classList.contains('icon-btn')) {
+                                    b.textContent = '⏳ Switching...';
+                                }
+                            }
+                        });
+                        try {
+                            vscode.postMessage({ command: 'switch', accountId: id, email: email });
+                        } catch (err) {
+                            touched.forEach(({ el, html, wasDisabled }) => {
+                                el.disabled = wasDisabled;
+                                el.style.opacity = '';
+                                el.innerHTML = html;
+                            });
+                        }
                     }
                     function refreshAccount(id, btn) {
                         if (btn) {

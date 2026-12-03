@@ -42,6 +42,7 @@ const child_process_1 = require("child_process");
 const constants_1 = require("./constants");
 const dbManager_1 = require("./dbManager");
 const i18n_1 = require("./i18n");
+const utils_1 = require("./utils");
 /**
  * Format credential expiration timestamp into local timezone microsecond ISO format (e.g., 2026-11-14T08:12:44.9342106+08:00)
  * Compatible with Antigravity IDE 2.6/2.7 underlying agy.exe credential parser
@@ -631,10 +632,68 @@ $secret = Get-Content -Raw -Path ${JSON.stringify(dataFile)}
         }
     }
     /**
+     * Patch UnifiedStateSync T5 userStatus protobuf base64 payload so display name (field 3)
+     * and email (field 7) update live without wiping cascadeModelConfigData (field 33) or userTier (field 36).
+     */
+    static patchUserStatusPayload(existingBase64, { name, email } = {}) {
+        const cleanEmail = typeof email === 'string' ? email.trim() : '';
+        const cleanName = (typeof name === 'string' && name.trim()) ? name.trim() : cleanEmail;
+        const field2 = Buffer.concat([
+            (0, utils_1.encodeVarint)((2 << 3) | 0),
+            (0, utils_1.encodeVarint)(1)
+        ]);
+        const patchedParts = [];
+        let baseBuf = Buffer.alloc(0);
+        let hasField2 = false;
+        if (typeof existingBase64 === 'string' && existingBase64.trim()) {
+            try {
+                const raw = Buffer.from(existingBase64.trim(), 'base64');
+                let stripped = (0, utils_1.removeField)(raw, 3);
+                stripped = (0, utils_1.removeField)(stripped, 7);
+                stripped = (0, utils_1.removeField)(stripped, 38);
+                let offset = 0;
+                while (offset < stripped.length) {
+                    const [tag, nOff] = (0, utils_1.readVarint)(stripped, offset);
+                    const wireType = tag & 7;
+                    const fieldNum = tag >>> 3;
+                    if (fieldNum === 0) {
+                        throw new Error('Invalid field number 0 in userStatus protobuf');
+                    }
+                    if (fieldNum === 2) {
+                        hasField2 = true;
+                    }
+                    const nextOffset = (0, utils_1.skipField)(stripped, nOff, wireType);
+                    if (nextOffset > stripped.length) {
+                        throw new Error('Truncated field in userStatus protobuf');
+                    }
+                    offset = nextOffset;
+                }
+                baseBuf = stripped;
+            }
+            catch {
+                baseBuf = Buffer.alloc(0);
+                hasField2 = false;
+            }
+        }
+        if (baseBuf.length > 0) {
+            patchedParts.push(baseBuf);
+        }
+        if (!hasField2) {
+            patchedParts.push(field2);
+        }
+        if (cleanName) {
+            patchedParts.push(dbManager_1.DBManager.encodeStringField(3, cleanName));
+        }
+        if (cleanEmail) {
+            patchedParts.push(dbManager_1.DBManager.encodeStringField(7, cleanEmail));
+        }
+        return Buffer.concat(patchedParts).toString('base64');
+    }
+    /**
      * In-place hot switch: updates DB / Keyring / CLI files + refreshes in-memory OAuth token
      * and chat auth state via Electron IPC (antigravityUnifiedStateSync) without restarting the IDE.
      */
-    static async executeHotSwitch({ vscodeApi, accessToken, refreshToken, expiry, email, dbPaths, idToken, systemCredential, restartBackend = true }) {
+    static async executeHotSwitch({ vscodeApi, accessToken, refreshToken, expiry, email, name, dbPaths, idToken, systemCredential, restartBackend = true }) {
         try {
             await dbManager_1.DBManager.injectToken(accessToken, refreshToken, expiry, email, dbPaths, idToken);
         }
@@ -654,6 +713,7 @@ $secret = Get-Content -Raw -Path ${JSON.stringify(dataFile)}
             console.warn('[Relay] Hot switch CLI sync warning:', cliErr);
         }
         let ipcUpdated = false;
+        let userStatusUpdated = false;
         const uss = vscodeApi && vscodeApi.antigravityUnifiedStateSync;
         if (uss && uss.OAuthPreferences && typeof uss.OAuthPreferences.setOAuthTokenInfo === 'function') {
             try {
@@ -700,7 +760,29 @@ $secret = Get-Content -Raw -Path ${JSON.stringify(dataFile)}
                     console.warn('[Relay] Hot switch authStateWithContextSentinelKey update warning:', authStateErr);
                 }
             }
-            if (uss.UserStatus && typeof uss.UserStatus.clearUserStatus === 'function') {
+            if (!restartBackend && typeof uss.pushUpdate === 'function') {
+                try {
+                    const existingUserStatusB64 = (uss.UserStatus && typeof uss.UserStatus.getUserStatus === 'function')
+                        ? await uss.UserStatus.getUserStatus()
+                        : '';
+                    const patchedUserStatusB64 = SwitcherProxy.patchUserStatusPayload(existingUserStatusB64, { name, email });
+                    await uss.pushUpdate({
+                        topicName: 'uss-userStatus',
+                        appliedUpdate: {
+                            key: 'userStatusSentinelKey',
+                            newRow: {
+                                value: patchedUserStatusB64,
+                                eTag: 0
+                            }
+                        }
+                    });
+                    userStatusUpdated = true;
+                }
+                catch (statusErr) {
+                    console.warn('[Relay] Hot switch patch uss-userStatus warning:', statusErr);
+                }
+            }
+            else if (uss.UserStatus && typeof uss.UserStatus.clearUserStatus === 'function') {
                 try {
                     await uss.UserStatus.clearUserStatus();
                 }
@@ -733,7 +815,7 @@ $secret = Get-Content -Raw -Path ${JSON.stringify(dataFile)}
         catch (cmdErr) {
             console.warn('[Relay] Hot switch post-sync command warning:', cmdErr);
         }
-        return { ipcUpdated, backendRestarted, backendRestartSkippedByRateLimit };
+        return { ipcUpdated, userStatusUpdated, backendRestarted, backendRestartSkippedByRateLimit };
     }
     /**
      * Decode CascadeTrajectorySummary protobuf wire format to determine if a session is still busy.
